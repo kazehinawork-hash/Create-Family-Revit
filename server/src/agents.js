@@ -698,17 +698,30 @@ async function claudeCliJson(messages, options = {}) {
   };
 }
 
+/**
+ * Turns a Command Code run gets. Reading an attachment costs the CLI turns, so the
+ * budget grows with the file count instead of staying at a flat 3: eight images must
+ * still leave turns for the spec. Capped so a bad payload cannot ask for hundreds.
+ */
+export function commandCodeTurnBudget({ attachmentCount = 0, extraTurns = 0 } = {}) {
+  const files = Math.max(0, Number(attachmentCount) || 0);
+  const base = files > 0 ? 2 + files : 2;
+  return Math.min(16, base + Math.max(0, Number(extraTurns) || 0));
+}
+
 async function commandCodeJson(messages, options = {}) {
   const prompt = flatten(messages);
   const workspace = prepareWorkspace(options.attachments);
   const startedAt = Date.now();
 
   try {
-    // The brief needs one answer; a run with no answer yet gets one more turn so the
-    // model can finish instead of dying on "Reached maximum conversation turns".
-    // Headless runs withhold tools anyway, so nothing is written to disk.
-    const extraTurns = Number(options.commandCodeMaxTurns) || 0;
-    const maxTurns = (options.attachments && options.attachments.length > 0 ? 3 : 2) + extraTurns;
+    // The brief needs one answer; each attachment costs a read turn, and a run that
+    // already answered gets one more turn to finish instead of dying on
+    // "Reached maximum conversation turns". Headless runs withhold tools anyway.
+    const maxTurns = commandCodeTurnBudget({
+      attachmentCount: options.attachments?.length ?? 0,
+      extraTurns: options.commandCodeMaxTurns,
+    });
 
     const result = await runCommandCode(
       prompt,

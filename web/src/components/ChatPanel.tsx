@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import type { FamilySpec, Issue } from "@family/spec-core";
+import { MAX_CHAT_ATTACHMENTS, type FamilySpec, type Issue } from "@family/spec-core";
 import {
   isImageDocument,
   type AgentBackends,
@@ -8,9 +8,7 @@ import {
 } from "../lib/api";
 import type { ApiKeyStatus } from "./ApiKeyPanel";
 
-const ApiKeyPanel = lazy(() =>
-  import("./ApiKeyPanel").then((m) => ({ default: m.ApiKeyPanel })),
-);
+const ApiKeyPanel = lazy(() => import("./ApiKeyPanel").then((m) => ({ default: m.ApiKeyPanel })));
 
 function hasSavedApiKey(): boolean {
   try {
@@ -183,6 +181,7 @@ export function ChatPanel({
 
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<UploadedDocument | null>(null);
+  const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -539,9 +538,7 @@ export function ChatPanel({
                         }}
                       >
                         <span className="msg-user-target-part">{target.partName}</span>
-                        {target.note && (
-                          <span className="msg-user-target-note">{target.note}</span>
-                        )}
+                        {target.note && <span className="msg-user-target-note">{target.note}</span>}
                         {missing && (
                           <span className="msg-user-target-stale">{t.chatTargetChanged}</span>
                         )}
@@ -592,7 +589,10 @@ export function ChatPanel({
                               ? t.chatPartRemoved
                               : t.chatPartUpdated;
                         return (
-                          <li key={`${part.kind}-${part.id}`} className={`change-part ${part.kind}`}>
+                          <li
+                            key={`${part.kind}-${part.id}`}
+                            className={`change-part ${part.kind}`}
+                          >
                             <span className="change-kind">{label}</span>
                             {part.kind === "removed" ? (
                               <span className="change-name">{part.name}</span>
@@ -781,14 +781,12 @@ export function ChatPanel({
                 <div className="meta chat-meta-line" data-testid="chat-meta">
                   {entry.metaInfo.elapsed && (
                     <span>
-                      <span className="meta-label">{t.chatMetaTime}</span>{" "}
-                      {entry.metaInfo.elapsed}
+                      <span className="meta-label">{t.chatMetaTime}</span> {entry.metaInfo.elapsed}
                     </span>
                   )}
                   {entry.metaInfo.model && (
                     <span>
-                      <span className="meta-label">{t.chatMetaModel}</span>{" "}
-                      {entry.metaInfo.model}
+                      <span className="meta-label">{t.chatMetaModel}</span> {entry.metaInfo.model}
                     </span>
                   )}
                   {entry.metaInfo.calls !== undefined && (
@@ -808,9 +806,7 @@ export function ChatPanel({
                   {entry.metaInfo.cached && (
                     <span className="meta-muted">{entry.metaInfo.cached}</span>
                   )}
-                  {entry.metaInfo.local && (
-                    <span className="meta-muted">⚡ local</span>
-                  )}
+                  {entry.metaInfo.local && <span className="meta-muted">⚡ local</span>}
                 </div>
               ) : (
                 entry.meta && <div className="meta">{entry.meta}</div>
@@ -849,7 +845,8 @@ export function ChatPanel({
                   })}
                 </details>
               )}
-              {((entry.changes?.changedPartIds.length ?? 0) > 0 || entry.undoSpec !== undefined) && (
+              {((entry.changes?.changedPartIds.length ?? 0) > 0 ||
+                entry.undoSpec !== undefined) && (
                 <div className="chat-result-actions">
                   {(entry.changes?.changedPartIds.length ?? 0) > 0 && onHighlightParts && (
                     <button
@@ -918,7 +915,26 @@ export function ChatPanel({
         )}
       </div>
 
-      <div className="chat-composer">
+      <div
+        className={`chat-composer${dragging ? " is-dragging" : ""}`}
+        onDragOver={(event) => {
+          if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          setDragging(true);
+        }}
+        onDragLeave={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+          setDragging(false);
+        }}
+        onDrop={(event) => {
+          if (!event.dataTransfer.files?.length) return;
+          event.preventDefault();
+          setDragging(false);
+          onAttach(Array.from(event.dataTransfer.files));
+        }}
+      >
+        {dragging && <div className="composer-drop-hint">{t.appAttachDropHint}</div>}
         {targets.length > 0 && (
           <div className="composer-targets" data-testid="composer-targets">
             {targets.map((target, index) => (
@@ -932,9 +948,7 @@ export function ChatPanel({
                   type="button"
                   className="composer-target-name"
                   title={
-                    partIds.includes(target.partId)
-                      ? t.chatFocusPartHint
-                      : t.chatTargetChanged
+                    partIds.includes(target.partId) ? t.chatFocusPartHint : t.chatTargetChanged
                   }
                   disabled={!partIds.includes(target.partId)}
                   onClick={() => onFocusPart?.(target.partId)}
@@ -959,7 +973,13 @@ export function ChatPanel({
           </div>
         )}
         {attachments.length > 0 && (
-          <div className="attachments-list">
+          <div className="attachments-list" data-testid="attachments-list">
+            <span className="attachments-count" data-testid="attachments-count">
+              {t.appAttachRemaining(
+                formatNumber(MAX_CHAT_ATTACHMENTS),
+                formatNumber(MAX_CHAT_ATTACHMENTS - attachments.length),
+              )}
+            </span>
             {attachments.map((doc, idx) => {
               const showThumb = isImageDocument(doc) && Boolean(doc.url);
               return (
@@ -1042,6 +1062,13 @@ export function ChatPanel({
               onAttach(imageFiles);
             }
           }}
+          onDrop={(event) => {
+            if (!event.dataTransfer.files?.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setDragging(false);
+            onAttach(Array.from(event.dataTransfer.files));
+          }}
           onChange={(event) => {
             setDraft(event.target.value);
             const node = event.currentTarget;
@@ -1067,8 +1094,12 @@ export function ChatPanel({
           type="button"
           className="attach"
           onClick={() => fileRef.current?.click()}
-          disabled={disabled}
-          title={t.chatAttach}
+          disabled={disabled || attachments.length >= MAX_CHAT_ATTACHMENTS}
+          title={
+            attachments.length >= MAX_CHAT_ATTACHMENTS
+              ? t.appAttachRemaining(formatNumber(MAX_CHAT_ATTACHMENTS), formatNumber(0))
+              : t.chatAttach
+          }
           aria-label={t.chatAttach}
         >
           <svg

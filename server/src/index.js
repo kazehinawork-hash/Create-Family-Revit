@@ -3,12 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
-import { analyzeSpec, migrateSpec } from "@family/spec-core";
+import { MAX_CHAT_ATTACHMENTS, MAX_UPLOAD_BYTES, analyzeSpec, migrateSpec } from "@family/spec-core";
 import { config, ROOT } from "./config.js";
 import { design } from "./designer.js";
 import { buildFamily, buildMultiType, getBuildOutputRoots } from "./bridge.js";
 import { auditBuild } from "./build-qa.js";
 import { agentStatus, detectAgentBackends, getCmdcModels } from "./agents.js";
+import { normalizeAttachments as normalizeUploadPaths } from "./attachments.js";
 import { bridgeAlive, ensureBridge, findRevitExe } from "./revit.js";
 import { createPortablePackage } from "./portable.js";
 import { extractModelCatalog, extractModelIds, normalizeModelBaseUrl } from "./model-list.js";
@@ -119,6 +120,9 @@ function designValidationMessage(parsed) {
       ? "Nội dung mô tả quá dài (tối đa 50.000 ký tự)."
       : "Hãy mô tả thiết bị bạn cần dựng.";
   }
+  if (path === "attachments") {
+    return `Tối đa ${MAX_CHAT_ATTACHMENTS} tệp mỗi tin nhắn — bỏ bớt rồi gửi lại.`;
+  }
   return path ? `Yêu cầu không hợp lệ ở "${path}".` : "Yêu cầu không hợp lệ.";
 }
 
@@ -128,17 +132,7 @@ app.use(express.json({ limit: "30mb" }));
 app.use("/api/v1", v1Router);
 
 function normalizeAttachments(raw) {
-  if (!Array.isArray(raw)) return [];
-  const uploadsRoot = path.resolve(config.dirs.uploads);
-
-  return raw
-    .filter((entry) => entry && typeof entry.path === "string")
-    .map((entry) => ({
-      path: path.resolve(entry.path),
-      name: path.basename(entry.path).replace(/^\d+-/, ""),
-    }))
-    .filter((entry) => entry.path.startsWith(uploadsRoot + path.sep) && fs.existsSync(entry.path))
-    .slice(0, 4);
+  return normalizeUploadPaths(raw, config.dirs.uploads);
 }
 
 app.post("/api/upload", (req, res) => {
@@ -155,7 +149,7 @@ app.post("/api/upload", (req, res) => {
       res.status(400).json({ error: "The file is empty" });
       return;
     }
-    if (buffer.length > 20 * 1024 * 1024) {
+    if (buffer.length > MAX_UPLOAD_BYTES) {
       res.status(413).json({ error: "Files up to 20 MB are supported" });
       return;
     }
