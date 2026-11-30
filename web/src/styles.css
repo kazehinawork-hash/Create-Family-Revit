@@ -1491,8 +1491,32 @@ body.resizing {
   flex: 1 0 100%;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.attachments-count {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.chat-composer.is-dragging {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+  background: var(--accent-soft);
+}
+
+.composer-drop-hint {
+  flex: 1 0 100%;
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
 }
 
 .attachment-chip {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_CHAT_ATTACHMENTS } from "@family/spec-core";
 
 const customApiConfig = z
   .object({
@@ -58,7 +59,7 @@ export const designRequest = z.object({
   commandCodeApiKey: z.string().trim().max(400).optional(),
   attachments: z
     .array(z.object({ path: z.string().min(1), name: z.string().optional() }))
-    .max(4)
+    .max(MAX_CHAT_ATTACHMENTS)
     .optional(),
   /** Parts and/or pinned notes the user selected in the 3D viewer. */
   targets: z.array(chatTarget).max(20).optional(),

@@ -10,7 +10,14 @@ test("design requests need a non-empty prompt within the limit", () => {
   assert.equal(
     designRequest.safeParse({
       prompt: "ok",
-      attachments: [{ path: "a" }, { path: "b" }, { path: "c" }, { path: "d" }, { path: "e" }],
+      attachments: Array.from({ length: 8 }, (_, index) => ({ path: `f${index}` })),
+    }).success,
+    true,
+  );
+  assert.equal(
+    designRequest.safeParse({
+      prompt: "ok",
+      attachments: Array.from({ length: 9 }, (_, index) => ({ path: `f${index}` })),
     }).success,
     false,
   );

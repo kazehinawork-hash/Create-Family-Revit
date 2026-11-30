@@ -1,8 +1,9 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
-import type { FamilySpec } from "@family/spec-core";
+import { useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { MAX_CHAT_ATTACHMENTS, type FamilySpec } from "@family/spec-core";
 import type { ChatTarget, ModelNote } from "../lib/annotations";
 import { targetFromNote } from "../lib/annotations";
 import { uploadDocument, type UploadedDocument } from "../lib/api";
+import { shrinkImageForUpload } from "../lib/image-resize";
 import { useI18n } from "../lib/i18n";
 import { useStudio } from "./StudioContext";
 
@@ -24,17 +25,48 @@ export function useDesignAttachments({
   const { t, formatNumber } = useI18n();
   const { state, dispatch } = useStudio();
   const { modelNotes } = state;
-  const [attachments, setAttachments] = useState<UploadedDocument[]>([]);
+  const [attachments, setAttachmentsState] = useState<UploadedDocument[]>([]);
   const [uploading, setUploading] = useState(false);
+  // A paste and a file-picker drop can land in the same tick; the ref keeps the
+  // remaining slots correct without waiting for a re-render.
+  const attachmentsRef = useRef<UploadedDocument[]>([]);
+  attachmentsRef.current = attachments;
+
+  const updateAttachments = (next: UploadedDocument[]) => {
+    attachmentsRef.current = next;
+    setAttachmentsState(next);
+  };
 
   const handleAttach = async (files: File[]) => {
+    if (files.length === 0) return;
+
+    // Reject outright instead of uploading files the server would drop: the user has
+    // to see that the extras were not sent. The limit is shared with the server.
+    const room = MAX_CHAT_ATTACHMENTS - attachmentsRef.current.length;
+    if (files.length > room) {
+      dispatch({
+        type: "PUSH_ENTRY",
+        entry: {
+          role: "agent",
+          text: t.appAttachTooMany(
+            formatNumber(MAX_CHAT_ATTACHMENTS),
+            formatNumber(files.length),
+            formatNumber(Math.max(0, room)),
+          ),
+          tone: "error",
+        },
+      });
+      if (room <= 0) return;
+    }
+    const accepted = files.slice(0, Math.max(0, room));
+
     setUploading(true);
     try {
       const uploaded: UploadedDocument[] = [];
-      for (const file of files) {
-        uploaded.push(await uploadDocument(file));
+      for (const file of accepted) {
+        uploaded.push(await uploadDocument(await shrinkImageForUpload(file)));
       }
-      setAttachments((current) => [...current, ...uploaded]);
+      updateAttachments([...attachmentsRef.current, ...uploaded].slice(0, MAX_CHAT_ATTACHMENTS));
     } catch (error) {
       dispatch({
         type: "PUSH_ENTRY",
@@ -50,10 +82,10 @@ export function useDesignAttachments({
   };
 
   const handleRemoveAttachment = (index: number) => {
-    setAttachments((current) => current.filter((_, idx) => idx !== index));
+    updateAttachments(attachmentsRef.current.filter((_, idx) => idx !== index));
   };
 
-  const clearAttachments = () => setAttachments([]);
+  const clearAttachments = () => updateAttachments([]);
 
   const handleSendPartsToChat = (incoming: ChatTarget[]) => {
     dispatch({ type: "ADD_CHAT_TARGETS", targets: incoming });

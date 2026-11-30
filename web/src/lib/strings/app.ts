@@ -17,6 +17,13 @@ const viDictionary = {
   appChatGreeting:
     "Xin chào! Hãy mô tả thiết bị bạn cần dựng hoặc kéo thả tài liệu/bản vẽ (PDF, ảnh) vào đây để tôi bắt đầu thiết kế từ đầu.",
   appAttachFailed: (message: string) => `Không đính kèm được tệp: ${message}`,
+  appAttachTooMany: (limit: string, picked: string, room: string) =>
+    room === "0"
+      ? `Mỗi tin nhắn chỉ đính kèm tối đa ${limit} tệp. Bỏ bớt tệp cũ rồi thử lại (bạn vừa chọn ${picked}).`
+      : `Mỗi tin nhắn chỉ đính kèm tối đa ${limit} tệp — chỉ nhận ${room}/${picked} tệp vừa chọn.`,
+  appAttachRemaining: (limit: string, remaining: string) =>
+    `${remaining}/${limit} tệp còn lại cho tin nhắn này`,
+  appAttachDropHint: "Thả tệp vào đây để đính kèm",
 
   // Durations (the unit labels are part of the message)
   appDurationUnknown: "—",
@@ -216,6 +223,13 @@ export const en: Translation<typeof vi> = {
   appChatGreeting:
     "Hi! Describe the equipment you need built, or drop documents/drawings (PDF, images) here and I'll start the design from scratch.",
   appAttachFailed: (message) => `Could not attach file: ${message}`,
+  appAttachTooMany: (limit, picked, room) =>
+    room === "0"
+      ? `A message can carry at most ${limit} files. Remove some and try again (you picked ${picked}).`
+      : `A message can carry at most ${limit} files — accepted ${room} of the ${picked} you picked.`,
+  appAttachRemaining: (limit, remaining) =>
+    `${remaining}/${limit} attachment slots left for this message`,
+  appAttachDropHint: "Drop files here to attach them",
 
   appDurationUnknown: "—",
   appDurationSeconds: (seconds) => `${seconds} s`,
@@ -390,6 +404,12 @@ export const zh: Translation<typeof vi> = {
   appChatGreeting:
     "你好！请描述需要构建的设备，或在此拖入文档/图纸（PDF、图片），我会从零开始设计。",
   appAttachFailed: (message) => `无法附加文件：${message}`,
+  appAttachTooMany: (limit, picked, room) =>
+    room === "0"
+      ? `每条消息最多附加 ${limit} 个文件。请移除一些后重试（你选择了 ${picked} 个）。`
+      : `每条消息最多附加 ${limit} 个文件——已接受所选 ${picked} 个中的 ${room} 个。`,
+  appAttachRemaining: (limit, remaining) => `本条消息还可附加 ${remaining}/${limit} 个文件`,
+  appAttachDropHint: "将文件拖放到此处即可附加",
 
   appDurationUnknown: "—",
   appDurationSeconds: (seconds) => `${seconds} 秒`,
