@@ -80,6 +80,84 @@ function cylinderSegments(
   return Math.min(config.max, Math.max(config.min, requested, chord));
 }
 
+function revolveSegments(
+  maxRadius: number,
+  phiLength: number,
+  requested: number,
+  quality: PreviewQuality = "high",
+): number {
+  const config = QUALITY[quality];
+  const chord = Math.ceil((phiLength * Math.max(Math.abs(maxRadius), 1)) / config.chord);
+  return Math.min(config.max, Math.max(config.min, requested, chord));
+}
+
+/**
+ * Builds an indexed hollow cylinder (annular pipe) along +Y from y = 0 to y = height
+ * with smooth radial normals on the outer/inner walls and sharp flat normals on both end caps.
+ */
+function hollowCylinderGeometry(
+  outerRadius: number,
+  innerRadius: number,
+  height: number,
+  segments: number,
+): THREE.BufferGeometry {
+  const radial = Math.max(3, Math.floor(segments));
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+
+  const cosTable = new Float64Array(radial);
+  const sinTable = new Float64Array(radial);
+  for (let i = 0; i < radial; i += 1) {
+    const theta = (2 * Math.PI * i) / radial;
+    sinTable[i] = Math.sin(theta);
+    cosTable[i] = Math.cos(theta);
+  }
+
+  const pushRing = (radius: number, y: number, nxScale: number, ny: number, nzScale: number) => {
+    const base = positions.length / 3;
+    for (let i = 0; i < radial; i += 1) {
+      const sin = sinTable[i];
+      const cos = cosTable[i];
+      positions.push(radius * sin, y, radius * cos);
+      normals.push(nxScale * sin, ny, nzScale * cos);
+    }
+    return base;
+  };
+
+  // Separate vertex rings per surface preserve crisp 90-degree cap creases while keeping walls smooth.
+  const outerBot = pushRing(outerRadius, 0, 1, 0, 1);
+  const outerTop = pushRing(outerRadius, height, 1, 0, 1);
+  const innerBot = pushRing(innerRadius, 0, -1, 0, -1);
+  const innerTop = pushRing(innerRadius, height, -1, 0, -1);
+  const capTopOut = pushRing(outerRadius, height, 0, 1, 0);
+  const capTopIn = pushRing(innerRadius, height, 0, 1, 0);
+  const capBotOut = pushRing(outerRadius, 0, 0, -1, 0);
+  const capBotIn = pushRing(innerRadius, 0, 0, -1, 0);
+
+  for (let i = 0; i < radial; i += 1) {
+    const next = (i + 1) % radial;
+    // Outer wall (+radial)
+    indices.push(outerBot + i, outerBot + next, outerTop + i);
+    indices.push(outerBot + next, outerTop + next, outerTop + i);
+    // Inner wall (-radial)
+    indices.push(innerBot + i, innerTop + i, innerBot + next);
+    indices.push(innerBot + next, innerTop + i, innerTop + next);
+    // Top annular cap (+Y)
+    indices.push(capTopOut + i, capTopOut + next, capTopIn + i);
+    indices.push(capTopOut + next, capTopIn + next, capTopIn + i);
+    // Bottom annular cap (-Y)
+    indices.push(capBotOut + i, capBotIn + i, capBotOut + next);
+    indices.push(capBotOut + next, capBotIn + i, capBotIn + next);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setIndex(indices);
+  return geometry;
+}
+
 function pushTriangle(indices: number[], handed: number, a: number, b: number, c: number): void {
   if (handed >= 0) indices.push(a, b, c);
   else indices.push(a, c, b);
@@ -321,101 +399,177 @@ function signedArea2D(points: THREE.Vector2[]): number {
   return area / 2;
 }
 
+const REVOLVE_CREASE_COS = Math.cos((24 * Math.PI) / 180);
+
+function normalize2D(x: number, y: number): [number, number] {
+  const len = Math.hypot(x, y) || 1;
+  return [x / len, y / len];
+}
+
 /**
- * Normalizes profile winding in (r, h), builds a LatheGeometry around Y, and
- * closes partial revolutions (< 360°) with outward-facing flat end caps so every
- * revolve has positive signed volume and outward normals regardless of point order.
+ * Normalizes profile winding in (r, h), builds an indexed revolution around Y with
+ * quality- and radius-scaled circumferential segments, preserves sharp creases (>= 24°)
+ * while smoothing gentle profile transitions and radial walls, and closes partial
+ * revolutions (< 360°) with outward-facing flat end caps.
  */
-function revolveGeometry(solid: Extract<ResolvedSolid, { kind: "revolve" }>): THREE.BufferGeometry {
-  let points = solid.points.map(([r, h]) => new THREE.Vector2(Math.max(0, Math.abs(r)), h));
-  if (points.length >= 3 && signedArea2D(points) < 0) {
-    points = [...points].reverse();
+function revolveGeometry(
+  solid: Extract<ResolvedSolid, { kind: "revolve" }>,
+  quality: PreviewQuality = "high",
+): THREE.BufferGeometry {
+  const rawPoints = solid.points.map(([r, h]) => new THREE.Vector2(Math.max(0, Math.abs(r)), h));
+  const contour: THREE.Vector2[] = [];
+  for (const point of rawPoints) {
+    const prev = contour[contour.length - 1];
+    if (!prev || prev.distanceToSquared(point) > 1e-8) contour.push(point);
+  }
+  if (contour.length > 1 && contour[contour.length - 1].distanceToSquared(contour[0]) <= 1e-8) {
+    contour.pop();
+  }
+  if (contour.length < 3) return new THREE.BufferGeometry();
+
+  if (signedArea2D(contour) < 0) {
+    contour.reverse();
   }
 
-  const segments = Math.min(96, Math.max(12, solid.segments || 32));
   const rawAngle = solid.angle === 0 ? 360 : solid.angle;
   const clampedAngle = Math.max(-360, Math.min(360, rawAngle));
   const phiStart = ((solid.startAngle + (clampedAngle < 0 ? clampedAngle : 0)) * Math.PI) / 180;
   const phiLength = (Math.abs(clampedAngle) * Math.PI) / 180;
+  const isFull = phiLength >= Math.PI * 2 - 1e-6;
 
-  const geometry = new THREE.LatheGeometry(points, segments, phiStart, phiLength);
-  geometry.computeVertexNormals();
+  const maxRadius = contour.reduce((max, pt) => Math.max(max, pt.x), 0);
+  const segments = revolveSegments(maxRadius, phiLength, solid.segments || 32, quality);
+  const ringCount = isFull ? segments : segments + 1;
 
-  if (phiLength < Math.PI * 2 - 1e-6) {
-    const contour: THREE.Vector2[] = [];
-    for (const point of points) {
-      const prev = contour[contour.length - 1];
-      if (!prev || prev.distanceToSquared(point) > 1e-8) contour.push(point);
+  const sinTable = new Float64Array(ringCount);
+  const cosTable = new Float64Array(ringCount);
+  for (let i = 0; i < ringCount; i += 1) {
+    const phi = phiStart + (phiLength * i) / segments;
+    sinTable[i] = Math.sin(phi);
+    cosTable[i] = Math.cos(phi);
+  }
+
+  const n = contour.length;
+  const edges = contour.map((a, idx) => {
+    const b = contour[(idx + 1) % n];
+    const dr = b.x - a.x;
+    const dh = b.y - a.y;
+    const len = Math.hypot(dr, dh);
+    const isAxis = len <= 1e-6 || (a.x <= 1e-6 && b.x <= 1e-6);
+    const [nr, nh] = isAxis ? [0, 0] : [dh / len, -dr / len];
+    return { a, b, nr, nh, isAxis };
+  });
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+
+  const pushProfileRing = (r: number, h: number, nr: number, nh: number) => {
+    const isFlatCenter = r <= 1e-6 && Math.abs(nr) <= 1e-6;
+    const base = positions.length / 3;
+    if (isFlatCenter) {
+      positions.push(0, h, 0);
+      normals.push(0, nh >= 0 ? 1 : -1, 0);
+      return { base, single: true };
     }
-    if (contour.length > 1 && contour[contour.length - 1].distanceToSquared(contour[0]) <= 1e-8) {
-      contour.pop();
+    for (let i = 0; i < ringCount; i += 1) {
+      const sin = sinTable[i];
+      const cos = cosTable[i];
+      positions.push(r * sin, h, r * cos);
+      normals.push(nr * sin, nh, nr * cos);
+    }
+    return { base, single: false };
+  };
+
+  for (let j = 0; j < n; j += 1) {
+    const edge = edges[j];
+    if (edge.isAxis) continue;
+
+    const prev = edges[(j - 1 + n) % n];
+    const next = edges[(j + 1) % n];
+
+    let [nrA, nhA] = [edge.nr, edge.nh];
+    if (!prev.isAxis && edge.a.x > 1e-6) {
+      const dot = prev.nr * edge.nr + prev.nh * edge.nh;
+      if (dot >= REVOLVE_CREASE_COS) {
+        [nrA, nhA] = normalize2D(prev.nr + edge.nr, prev.nh + edge.nh);
+      }
     }
 
-    if (contour.length >= 3) {
-      const triangles = THREE.ShapeUtils.triangulateShape(contour, []);
-      if (triangles.length > 0) {
-        const posAttr = geometry.getAttribute("position");
-        const normAttr = geometry.getAttribute("normal");
-        const uvAttr = geometry.getAttribute("uv");
-        const idxAttr = geometry.getIndex();
+    let [nrB, nhB] = [edge.nr, edge.nh];
+    if (!next.isAxis && edge.b.x > 1e-6) {
+      const dot = edge.nr * next.nr + edge.nh * next.nh;
+      if (dot >= REVOLVE_CREASE_COS) {
+        [nrB, nhB] = normalize2D(edge.nr + next.nr, edge.nh + next.nh);
+      }
+    }
 
-        const positions = Array.from(posAttr.array as Float32Array);
-        const normals = Array.from(normAttr.array as Float32Array);
-        const uvs = Array.from(uvAttr.array as Float32Array);
-        const indices = idxAttr
-          ? Array.from(idxAttr.array as Uint16Array | Uint32Array)
-          : Array.from({ length: posAttr.count }, (_, i) => i);
+    const startRing = pushProfileRing(edge.a.x, edge.a.y, nrA, nhA);
+    const endRing = pushProfileRing(edge.b.x, edge.b.y, nrB, nhB);
 
-        const caps = [
-          { angle: phiStart, sign: -1 },
-          { angle: phiStart + phiLength, sign: 1 },
-        ];
-        const vA = new THREE.Vector3();
-        const vB = new THREE.Vector3();
-        const vC = new THREE.Vector3();
-        const e1 = new THREE.Vector3();
-        const e2 = new THREE.Vector3();
-        const faceNormal = new THREE.Vector3();
+    for (let i = 0; i < segments; i += 1) {
+      const nextI = isFull ? (i + 1) % segments : i + 1;
+      const a0 = startRing.single ? startRing.base : startRing.base + i;
+      const a1 = startRing.single ? startRing.base : startRing.base + nextI;
+      const b0 = endRing.single ? endRing.base : endRing.base + i;
+      const b1 = endRing.single ? endRing.base : endRing.base + nextI;
 
-        for (const cap of caps) {
-          const sin = Math.sin(cap.angle);
-          const cos = Math.cos(cap.angle);
-          const outward = new THREE.Vector3(cap.sign * cos, 0, -cap.sign * sin);
-          const baseIndex = positions.length / 3;
+      if (edge.a.x > 1e-6) indices.push(a0, a1, b0);
+      if (edge.b.x > 1e-6) indices.push(a1, b1, b0);
+    }
+  }
 
-          for (const pt of contour) {
-            positions.push(pt.x * sin, pt.y, pt.x * cos);
-            normals.push(outward.x, outward.y, outward.z);
-            uvs.push(0, 0);
-          }
+  if (!isFull) {
+    const triangles = THREE.ShapeUtils.triangulateShape(contour, []);
+    if (triangles.length > 0) {
+      const caps = [
+        { angle: phiStart, sign: -1 },
+        { angle: phiStart + phiLength, sign: 1 },
+      ];
+      const vA = new THREE.Vector3();
+      const vB = new THREE.Vector3();
+      const vC = new THREE.Vector3();
+      const e1 = new THREE.Vector3();
+      const e2 = new THREE.Vector3();
+      const faceNormal = new THREE.Vector3();
 
-          for (const [ia, ib, ic] of triangles) {
-            const pA = contour[ia];
-            const pB = contour[ib];
-            const pC = contour[ic];
-            vA.set(pA.x * sin, pA.y, pA.x * cos);
-            vB.set(pB.x * sin, pB.y, pB.x * cos);
-            vC.set(pC.x * sin, pC.y, pC.x * cos);
-            e1.subVectors(vB, vA);
-            e2.subVectors(vC, vA);
-            faceNormal.crossVectors(e1, e2);
-            if (faceNormal.dot(outward) >= 0) {
-              indices.push(baseIndex + ia, baseIndex + ib, baseIndex + ic);
-            } else {
-              indices.push(baseIndex + ia, baseIndex + ic, baseIndex + ib);
-            }
-          }
+      for (const cap of caps) {
+        const sin = Math.sin(cap.angle);
+        const cos = Math.cos(cap.angle);
+        const outward = new THREE.Vector3(cap.sign * cos, 0, -cap.sign * sin);
+        const baseIndex = positions.length / 3;
+
+        for (const pt of contour) {
+          positions.push(pt.x * sin, pt.y, pt.x * cos);
+          normals.push(outward.x, outward.y, outward.z);
         }
 
-        geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-        geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
-        geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-        geometry.setIndex(indices);
+        for (const [ia, ib, ic] of triangles) {
+          const pA = contour[ia];
+          const pB = contour[ib];
+          const pC = contour[ic];
+          vA.set(pA.x * sin, pA.y, pA.x * cos);
+          vB.set(pB.x * sin, pB.y, pB.x * cos);
+          vC.set(pC.x * sin, pC.y, pC.x * cos);
+          e1.subVectors(vB, vA);
+          e2.subVectors(vC, vA);
+          faceNormal.crossVectors(e1, e2);
+          if (faceNormal.dot(outward) >= 0) {
+            indices.push(baseIndex + ia, baseIndex + ib, baseIndex + ic);
+          } else {
+            indices.push(baseIndex + ia, baseIndex + ic, baseIndex + ib);
+          }
+        }
       }
     }
   }
 
-  // LatheGeometry rotates around Y axis (x = radius, y = height).
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geometry.setIndex(indices);
+
+  // Revolution rotates around Y axis (x = radius, y = height).
   // Map Y axis to solid.axis:
   if (solid.axis === "z") {
     geometry.rotateX(Math.PI / 2);
@@ -464,28 +618,17 @@ export function solidGeometry(
     const height = Math.abs(solid.height);
     // Chord length is quality-dependent: small pipes stay light, large drums get smoother.
     const segments = cylinderSegments(solid.radius, solid.segments, quality);
-    let geometry: THREE.BufferGeometry;
-
-    if (solid.innerRadius > 0) {
-      const shape = new THREE.Shape();
-      shape.absarc(0, 0, solid.radius, 0, Math.PI * 2, false);
-      const holePath = new THREE.Path();
-      holePath.absarc(0, 0, solid.innerRadius, 0, Math.PI * 2, true);
-      shape.holes.push(holePath);
-
-      // Extrude in 2D (X, Y) along Z by `height`.
-      // Rotate by +90 around X so extrusion axis Z aligns with UP (0, 1, 0),
-      // exactly matching CylinderGeometry before applyQuaternion(quaternion).
-      geometry = new THREE.ExtrudeGeometry(shape, {
-        depth: height,
-        bevelEnabled: false,
-        curveSegments: Math.max(config.min, Math.floor(segments * 0.75)),
-      });
-      geometry.rotateX(-Math.PI / 2);
-    } else {
-      geometry = new THREE.CylinderGeometry(solid.radius, solid.radius, height, segments, 1, false);
-      geometry.translate(0, height / 2, 0);
-    }
+    const geometry =
+      solid.innerRadius > 0
+        ? hollowCylinderGeometry(solid.radius, solid.innerRadius, height, segments)
+        : new THREE.CylinderGeometry(
+            solid.radius,
+            solid.radius,
+            height,
+            segments,
+            1,
+            false,
+          ).translate(0, height / 2, 0);
 
     const direction = axisDirection(solid.axis, solid.height);
     const quaternion = new THREE.Quaternion().setFromUnitVectors(UP, direction);
@@ -528,7 +671,7 @@ export function solidGeometry(
   }
 
   if (solid.kind === "revolve") {
-    return revolveGeometry(solid);
+    return revolveGeometry(solid, quality);
   }
 
   if (solid.kind === "tube") {
@@ -538,35 +681,18 @@ export function solidGeometry(
       solid.direction.z,
     ).normalize();
     const segments = cylinderSegments(solid.radius, solid.segments, quality);
+    const geometry =
+      solid.innerRadius > 0
+        ? hollowCylinderGeometry(solid.radius, solid.innerRadius, solid.length, segments)
+        : new THREE.CylinderGeometry(
+            solid.radius,
+            solid.radius,
+            solid.length,
+            segments,
+            1,
+            false,
+          ).translate(0, solid.length / 2, 0);
 
-    if (solid.innerRadius > 0) {
-      const shape = new THREE.Shape();
-      shape.absarc(0, 0, solid.radius, 0, Math.PI * 2, false);
-      const hole = new THREE.Path();
-      hole.absarc(0, 0, solid.innerRadius, 0, Math.PI * 2, true);
-      shape.holes.push(hole);
-      const geometry = new THREE.ExtrudeGeometry(shape, {
-        depth: solid.length,
-        bevelEnabled: false,
-        steps: 1,
-        curveSegments: Math.max(config.min, Math.floor(segments * 0.75)),
-      });
-      geometry.applyQuaternion(
-        new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction),
-      );
-      geometry.translate(solid.start.x, solid.start.y, solid.start.z);
-      return geometry;
-    }
-
-    const geometry = new THREE.CylinderGeometry(
-      solid.radius,
-      solid.radius,
-      solid.length,
-      segments,
-      1,
-      false,
-    );
-    geometry.translate(0, solid.length / 2, 0);
     geometry.applyQuaternion(
       new THREE.Quaternion().setFromUnitVectors(UP, direction),
     );
