@@ -506,3 +506,120 @@ test("CSG-cut and arrayed parts render outer edges cleanly across Wireframe, Hid
 
   expect(shaderErrors).toEqual([]);
 });
+
+test("floor drain revolve cone and hollow cylinder/tube render and pick cleanly across display modes", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const shaderErrors: string[] = [];
+  const SHADER_ERROR_RE = /Shader Error|VALIDATE_STATUS|redefinition|THREE\.WebGLProgram/i;
+  page.on("console", (msg) => {
+    const text = msg.text();
+    if (SHADER_ERROR_RE.test(text)) shaderErrors.push(`[console.${msg.type()}] ${text}`);
+  });
+  page.on("pageerror", (err) => {
+    shaderErrors.push(`[pageerror] ${err.message}`);
+  });
+
+  const floorDrainSpec = {
+    schemaVersion: "1.0",
+    name: "Stainless Steel Anti-Odor Floor Drain",
+    category: "Plumbing Fixture",
+    units: "mm",
+    parameters: [],
+    parts: [
+      {
+        id: "drain-cone",
+        name: "Drain Reducing Cone",
+        material: "Stainless Steel",
+        solid: {
+          kind: "revolve",
+          axis: "z",
+          origin: { x: 0, y: 0, z: 0 },
+          points: [
+            [75, 0],
+            [75, -6],
+            [62, -6],
+            [62, -25],
+            [32, -65],
+            [30, -65],
+            [60, -24],
+            [60, -4],
+            [73, -4],
+            [73, 0],
+          ],
+          angle: 360,
+          startAngle: 0,
+        },
+      },
+      {
+        id: "odor-trap-sleeve",
+        name: "Odor Trap Sleeve",
+        material: "Stainless Steel",
+        solid: {
+          kind: "cylinder",
+          axis: "z",
+          base: { x: 0, y: 0, z: -55 },
+          radius: 28,
+          innerRadius: 25,
+          height: 50,
+        },
+      },
+      {
+        id: "outlet-pipe",
+        name: "Outlet Pipe",
+        material: "Stainless Steel",
+        solid: {
+          kind: "tube",
+          start: { x: 0, y: 0, z: -65 },
+          end: { x: 0, y: 0, z: -115 },
+          radius: 32,
+          innerRadius: 29,
+        },
+      },
+    ],
+    materials: [{ name: "Stainless Steel", color: "#c4cbd1", metalness: 0.7, roughness: 0.3 }],
+  };
+
+  await page.route("**/api/design", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream; charset=utf-8",
+      body:
+        `data: ${JSON.stringify({ type: "job", jobId: "drain-e2e" })}\n\n` +
+        `data: ${JSON.stringify({
+          type: "spec",
+          spec: floorDrainSpec,
+          stats: { ...fakeStats, parts: 3, instances: 3, bounds: { x: 150, y: 150, z: 115 } },
+          issues: [],
+          errors: [],
+          outcome: "ok",
+        })}\n\n`,
+    });
+  });
+
+  await page.goto("/");
+  await page.locator("textarea").first().fill("Load floor drain revolve fixture.");
+  await page.getByTestId("chat-send").click();
+  await expect(page.locator(".viewer-caption")).toContainText("3 chi tiết");
+  await page.waitForTimeout(1500);
+  await page.locator('.viewer-tools button[title="Vừa khung"]').click();
+  await page.waitForTimeout(250);
+
+  const canvas = page.locator(".viewer canvas").first();
+  const coneHit = await scanCanvasForHover(page, canvas, "Drain Reducing Cone");
+  await page.mouse.click(coneHit.clientX, coneHit.clientY);
+  await expect(page.locator(".viewer-selected-chip")).toContainText("Drain Reducing Cone");
+
+  for (const mode of ["shaded", "hiddenLine", "wireframe", "shadedEdges"] as const) {
+    await page.getByTestId("viewer-display-mode-btn").click();
+    await page.getByTestId(`viewer-display-option-${mode}`).click();
+    await page.waitForTimeout(150);
+  }
+
+  await page.locator('.viewer-tools button[title="Mặt cắt"]').click();
+  await page.waitForTimeout(200);
+  await page.locator('button[aria-label="Đóng mặt cắt"]').click();
+
+  expect(shaderErrors).toEqual([]);
+});

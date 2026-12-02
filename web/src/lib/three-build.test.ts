@@ -402,6 +402,235 @@ describe("loft geometry", () => {
     geometry.computeBoundingBox();
     expect(geometry.boundingBox!.min.z).toBeCloseTo(0, 0);
   });
+
+  it("scales revolve segments with quality and radius beyond 96 in high quality", () => {
+    const drainCone: ResolvedSolid = {
+      kind: "revolve",
+      axis: "z",
+      origin: { x: 0, y: 0, z: 0 },
+      points: [
+        [150, 0],
+        [150, -10],
+        [60, -80],
+        [56, -80],
+        [146, -10],
+        [146, 0],
+      ],
+      angle: 360,
+      startAngle: 0,
+      segments: 32,
+    };
+
+    const standard = solidGeometry(drainCone, "standard");
+    const high = solidGeometry(drainCone, "high");
+    expect(high.getAttribute("position").count).toBeGreaterThan(
+      standard.getAttribute("position").count,
+    );
+
+    // Count distinct points on the top outer rim (z = 0, r = 150) to verify high quality > 96 segments.
+    const pos = high.getAttribute("position");
+    const rimAngles = new Set<string>();
+    for (let i = 0; i < pos.count; i += 1) {
+      if (Math.abs(pos.getZ(i)) < 1e-4) {
+        const r = Math.hypot(pos.getX(i), pos.getY(i));
+        if (Math.abs(r - 150) < 1e-3) {
+          rimAngles.add(`${Math.round(pos.getX(i) * 100)}|${Math.round(pos.getY(i) * 100)}`);
+        }
+      }
+    }
+    expect(rimAngles.size).toBeGreaterThan(128);
+  });
+
+  it("keeps revolve smooth around curved walls while preserving sharp step/rim creases and exact hollow volume", () => {
+    // Stepped hollow floor drain body + bottom reducing cone (no points on r = 0).
+    const profile: [number, number][] = [
+      [55, 0],
+      [55, -5],
+      [48, -5],
+      [48, -25],
+      [25, -55],
+      [25, -85],
+      [23, -85],
+      [23, -54],
+      [46, -24],
+      [46, -3],
+      [53, -3],
+      [53, 0],
+    ];
+    const solid: ResolvedSolid = {
+      kind: "revolve",
+      axis: "z",
+      origin: { x: 0, y: 0, z: 0 },
+      points: profile,
+      angle: 360,
+      startAngle: 0,
+      segments: 32,
+    };
+
+    const geometry = solidGeometry(solid, "high");
+    expectOutwardWinding(geometry);
+
+    // Exact Pappus volume: 2 * pi * sum((r0 + r1)/2 * signedAreaTriangle)
+    // Computed directly from 2D polygon decomposition around origin:
+    let expectedVolume = 0;
+    for (let i = 0; i < profile.length; i += 1) {
+      const [r0, h0] = profile[i];
+      const [r1, h1] = profile[(i + 1) % profile.length];
+      expectedVolume += ((r0 * h1 - r1 * h0) / 2) * ((r0 + r1) / 3);
+    }
+    expectedVolume = Math.abs(expectedVolume) * 2 * Math.PI;
+
+    const actualVolume = geometrySignedVolume(geometry);
+    expect(actualVolume).toBeGreaterThan(0);
+    expect(Math.abs(actualVolume - expectedVolume) / expectedVolume).toBeLessThan(0.005);
+
+    const pos = geometry.getAttribute("position");
+    const norm = geometry.getAttribute("normal");
+    let rimFlatTopCount = 0;
+    let rimOuterWallCount = 0;
+    for (let i = 0; i < pos.count; i += 1) {
+      const nx = norm.getX(i);
+      const ny = norm.getY(i);
+      const nz = norm.getZ(i);
+      expect(Math.hypot(nx, ny, nz)).toBeCloseTo(1, 3);
+
+      // At the sharp outer top rim (r = 55, z = 0), cap vertices must be pure +Z and wall vertices pure radial (nz = 0).
+      const r = Math.hypot(pos.getX(i), pos.getY(i));
+      if (Math.abs(pos.getZ(i)) < 1e-4 && Math.abs(r - 55) < 1e-3) {
+        if (Math.abs(nz - 1) < 1e-3) rimFlatTopCount += 1;
+        else if (Math.abs(nz) < 1e-3) rimOuterWallCount += 1;
+        else throw new Error(`Smeared normal at sharp rim: (${nx}, ${ny}, ${nz})`);
+      }
+    }
+    expect(rimFlatTopCount).toBeGreaterThan(32);
+    expect(rimOuterWallCount).toBeGreaterThan(32);
+
+    const extracted = extractPartEdges(geometry, 24);
+    expect(extracted.edges.getAttribute("position").count).toBeGreaterThan(0);
+    expect(extracted.smoothEdges.getAttribute("position").count).toBeGreaterThan(0);
+    expect(extracted.tangentEdges.getAttribute("position").count).toBe(0);
+  });
+
+  it("smooths gentle meridian arcs (< 24°) on revolve while keeping sharp end rims", () => {
+    // Bell-mouth profile with 10-degree curved arc steps (< 24° crease) bounded by flat rims (90°).
+    const arcPoints: [number, number][] = [[40, 0]];
+    for (let step = 0; step <= 9; step += 1) {
+      const a = (step / 9) * (Math.PI / 2);
+      arcPoints.push([40 + 20 * (1 - Math.cos(a)), 20 * Math.sin(a)]);
+    }
+    arcPoints.push([60, 25], [38, 25], [38, 0]);
+
+    const geometry = solidGeometry(
+      {
+        kind: "revolve",
+        axis: "z",
+        origin: { x: 0, y: 0, z: 0 },
+        points: arcPoints,
+        angle: 360,
+        startAngle: 0,
+        segments: 32,
+      },
+      "high",
+    );
+
+    expectOutwardWinding(geometry);
+    const extracted = extractPartEdges(geometry, 24);
+    // Smooth arc interior lines stay in smoothEdges, sharp top/bottom rims stay in edges.
+    expect(extracted.smoothEdges.getAttribute("position").count).toBeGreaterThan(0);
+    expect(extracted.edges.getAttribute("position").count).toBeGreaterThan(0);
+  });
+
+  it("builds hollow cylinders and hollow tubes with smooth walls, sharp cap rims, and accurate volume", () => {
+    const hollowCylinder: ResolvedSolid = {
+      kind: "cylinder",
+      base: { x: 0, y: 0, z: 0 },
+      radius: 60,
+      innerRadius: 52,
+      height: 80,
+      axis: "z",
+      segments: 32,
+    };
+    const hollowTube: ResolvedSolid = {
+      kind: "tube",
+      start: { x: 10, y: -20, z: 0 },
+      end: { x: 10, y: 60, z: 60 },
+      radius: 60,
+      innerRadius: 52,
+      direction: { x: 0, y: 0.8, z: 0.6 },
+      length: 100,
+      segments: 32,
+    };
+
+    const expectedCylVolume = Math.PI * (60 * 60 - 52 * 52) * 80;
+    const expectedTubeVolume = Math.PI * (60 * 60 - 52 * 52) * 100;
+
+    const cylStd = solidGeometry(hollowCylinder, "standard");
+    const cylHigh = solidGeometry(hollowCylinder, "high");
+    expect(cylHigh.getAttribute("position").count).toBeGreaterThan(
+      cylStd.getAttribute("position").count,
+    );
+
+    for (const [geom, expectedVol] of [
+      [cylHigh, expectedCylVolume],
+      [solidGeometry(hollowTube, "high"), expectedTubeVolume],
+    ] as const) {
+      expectOutwardWinding(geom);
+      const vol = geometrySignedVolume(geom);
+      expect(Math.abs(vol - expectedVol) / expectedVol).toBeLessThan(0.005);
+
+      const edges = extractPartEdges(geom, 24);
+      // 4 circular cap rims in `edges`, wall edges in `smoothEdges`, 0 false tangent seams.
+      expect(edges.edges.getAttribute("position").count).toBeGreaterThanOrEqual(4 * 90 * 2);
+      expect(edges.smoothEdges.getAttribute("position").count).toBeGreaterThan(0);
+      expect(edges.tangentEdges.getAttribute("position").count).toBe(0);
+    }
+
+    // Verify outer/inner wall normals on hollowCylinder are strictly radial & smooth, and cap normals strictly axial.
+    const pos = cylHigh.getAttribute("position");
+    const norm = cylHigh.getAttribute("normal");
+    let capVerts = 0;
+    let wallVerts = 0;
+    for (let i = 0; i < pos.count; i += 1) {
+      const nz = norm.getZ(i);
+      const r = Math.hypot(pos.getX(i), pos.getY(i));
+      const nr = Math.hypot(norm.getX(i), norm.getY(i));
+      if (Math.abs(Math.abs(nz) - 1) < 1e-4) {
+        capVerts += 1;
+        expect(nr).toBeCloseTo(0, 4);
+      } else {
+        wallVerts += 1;
+        expect(nz).toBeCloseTo(0, 4);
+        const radialDot =
+          (pos.getX(i) * norm.getX(i) + pos.getY(i) * norm.getY(i)) / r;
+        expect(Math.abs(radialDot - (r > 56 ? 1 : -1))).toBeLessThan(1e-4);
+      }
+    }
+    expect(capVerts).toBeGreaterThan(0);
+    expect(wallVerts).toBeGreaterThan(0);
+
+    // CSG cut through a hollow cylinder must succeed with outward normals and positive volume.
+    const cutPart: ResolvedPart = {
+      id: "hollow-cut",
+      name: "Hollow Pipe With Side Hole",
+      solid: hollowCylinder,
+      cuts: [
+        {
+          kind: "cylinder",
+          base: { x: -70, y: 0, z: 40 },
+          radius: 12,
+          innerRadius: 0,
+          height: 140,
+          axis: "x",
+          segments: 24,
+        },
+      ],
+      array: { count: 1, axis: "x", spacing: 0 },
+    };
+    const built = buildPartGeometry(cutPart, "high");
+    expect(built.cutFailed).toBe(false);
+    expect(geometrySignedVolume(built.geometry)).toBeGreaterThan(expectedCylVolume * 0.8);
+    expectOutwardWinding(built.geometry);
+  });
 });
 
 describe("worker transfer", () => {
