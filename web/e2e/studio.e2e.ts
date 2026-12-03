@@ -77,9 +77,16 @@ test("Custom API panel recognises AQ. Gemini key, probes models via /api/check-m
   });
 
   await page.goto("/");
-  await page.locator(".model-api-button").click();
 
+  // The header button disappears as soon as the panel opens, and the panel can also open
+  // by itself while the studio is still loading. Wait for either, click only if the
+  // button is still there, and let the panel assertion decide.
   const panel = page.getByTestId("api-panel");
+  const openButton = page.locator(".model-api-button");
+  await expect(openButton.or(panel)).toBeVisible();
+  if (await openButton.isVisible()) {
+    await openButton.click({ timeout: 5_000 }).catch(() => {});
+  }
   await expect(panel).toBeVisible();
   await panel.getByLabel("API key").fill("AQ.test_placeholder_key");
 
