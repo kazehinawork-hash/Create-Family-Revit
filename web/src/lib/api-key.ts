@@ -4,6 +4,7 @@
  */
 
 export const COMMAND_CODE_BASE_URL = "https://api.commandcode.ai/provider/v1";
+export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 
 export interface KeyAnalysis {
   provider: string;
@@ -43,13 +44,13 @@ export function analyzeKeyOrInput(keyInput: string, baseUrl = ""): KeyAnalysis {
     };
   }
 
-  // 1. Google Gemini API: thường bắt đầu bằng AIzaSy...
-  if (trimmed.startsWith("AIzaSy") || trimmed.includes("AIza")) {
+  // 1. Google Gemini API: thường bắt đầu bằng AIzaSy... hoặc AQ....
+  if (trimmed.startsWith("AIzaSy") || trimmed.includes("AIza") || trimmed.startsWith("AQ.")) {
     return {
       provider: "gemini",
       label: "Google Gemini API",
       defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      defaultModel: "gemini-2.5-flash",
+      defaultModel: DEFAULT_GEMINI_MODEL,
     };
   }
 
@@ -129,7 +130,7 @@ export function analyzeKeyOrInput(keyInput: string, baseUrl = ""): KeyAnalysis {
         provider: "gemini",
         label: "Google Gemini API",
         defaultBaseUrl: trimmed,
-        defaultModel: "gemini-2.5-flash",
+        defaultModel: DEFAULT_GEMINI_MODEL,
       };
     }
     if (lower.includes("anthropic.com")) {
@@ -153,7 +154,7 @@ export function analyzeKeyOrInput(keyInput: string, baseUrl = ""): KeyAnalysis {
     provider: "gemini",
     label: "Tự động nhận diện",
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    defaultModel: "gemini-2.5-flash",
+    defaultModel: DEFAULT_GEMINI_MODEL,
   };
 }
 
@@ -166,7 +167,8 @@ export function resolveProviderKey(
   keys: string[],
   baseUrl = "",
 ): { providerKey: string; cliKey: string; usesCommandCode: boolean } {
-  const isClassicProviderKey = (key: string) => /^(AIza|sk-)/i.test(key);
+  const isClassicProviderKey = (key: string) =>
+    key.startsWith("AQ.") || /^(AIza|sk-)/i.test(key);
 
   const classicKey = keys.find(isClassicProviderKey) ?? "";
   const commandKey = keys.find((key) => key.startsWith("user_")) ?? "";
@@ -211,7 +213,7 @@ export function resolveModelName(
 export const SUGGESTED_MODELS: Record<string, string[]> = {
   commandcode: ["deepseek/deepseek-v4-flash", "google/gemini-3.8-flash", "gpt-5.4-mini"],
   openai: ["gpt-4o", "gpt-4o-mini"],
-  gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
+  gemini: [DEFAULT_GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.8-flash-lite"],
   anthropic: ["claude-3-7-sonnet-latest"],
 };
 
@@ -271,6 +273,111 @@ export function pickAutoModel({
   }
 
   return models[0] ?? "";
+}
+
+/**
+ * Pick the next untried suggested model that exists in `models` (or any untried
+ * suggestion when the endpoint did not return a catalog).
+ */
+export function nextFallbackModel({
+  models,
+  suggestions = [],
+  tried = [],
+}: {
+  models: string[];
+  suggestions?: string[];
+  tried?: string[];
+}): string {
+  const triedSet = new Set(tried);
+  for (const suggestion of suggestions) {
+    if (triedSet.has(suggestion)) continue;
+    if (models.length === 0 || models.includes(suggestion)) return suggestion;
+  }
+  return "";
+}
+
+export interface ModelCheckResponse {
+  ok?: boolean;
+  status?: number;
+  error?: string;
+  invalidKey?: boolean;
+  rateLimited?: boolean;
+  overloaded?: boolean;
+  unavailable?: boolean;
+  networkError?: boolean;
+}
+
+export type ModelCheckOutcome =
+  | { kind: "ok" }
+  | { kind: "overloaded" }
+  | { kind: "rate-limited" }
+  | { kind: "not-found" }
+  | { kind: "rejected" }
+  | { kind: "offline" }
+  | { kind: "server"; message: string };
+
+/**
+ * Probe `initialModel` via `/api/check-model`. When auto-selecting (`allowFallback`),
+ * a 404 (retired/removed model) automatically falls back to the next working entry in
+ * `suggestions` instead of failing on a stale default or saved id. 429 and 503 never
+ * trigger a "wrong key" error and stop probing without removing models.
+ */
+export async function probeModelWithFallback({
+  initialModel,
+  models,
+  suggestions = [],
+  allowFallback = true,
+  check,
+}: {
+  initialModel: string;
+  models: string[];
+  suggestions?: string[];
+  allowFallback?: boolean;
+  check: (modelId: string) => Promise<ModelCheckResponse>;
+}): Promise<{ model: string; outcome: ModelCheckOutcome }> {
+  if (!initialModel) return { model: "", outcome: { kind: "ok" } };
+
+  const tried: string[] = [];
+  let candidate = initialModel;
+
+  while (candidate) {
+    tried.push(candidate);
+    let res: ModelCheckResponse;
+    try {
+      res = await check(candidate);
+    } catch {
+      return { model: candidate, outcome: { kind: "offline" } };
+    }
+
+    if (res.ok) return { model: candidate, outcome: { kind: "ok" } };
+    if (res.networkError) return { model: candidate, outcome: { kind: "offline" } };
+    if (res.status === 401 || res.status === 403 || res.invalidKey) {
+      return { model: candidate, outcome: { kind: "rejected" } };
+    }
+    if (res.status === 429 || res.rateLimited) {
+      return { model: candidate, outcome: { kind: "rate-limited" } };
+    }
+    if (res.status === 503 || res.overloaded) {
+      return { model: candidate, outcome: { kind: "overloaded" } };
+    }
+    if (res.status === 404) {
+      if (allowFallback) {
+        const next = nextFallbackModel({ models, suggestions, tried });
+        if (next) {
+          candidate = next;
+          continue;
+        }
+      }
+      return { model: candidate, outcome: { kind: "not-found" } };
+    }
+
+    return {
+      model: candidate,
+      outcome: { kind: "server", message: String(res.error || `Model check failed (${res.status ?? "error"})`) },
+    };
+  }
+
+  return { model: initialModel, outcome: { kind: "not-found" } };
 }
 
 export interface ApiStatusLike {

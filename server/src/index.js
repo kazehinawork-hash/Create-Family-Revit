@@ -234,11 +234,17 @@ app.post("/api/verify-api", async (req, res) => {
       const root = modelBase.replace(/\/+$/, "");
       const endpoint = `${root}/models?key=${encodeURIComponent(trimmedKey)}`;
       const testRes = await fetch(endpoint, { signal: AbortSignal.timeout(8000) });
+        const message =
+          testRes.status === 429
+            ? "Google Gemini đang giới hạn tần suất (429); thử lại sau."
+            : testRes.status >= 500
+              ? `Google Gemini đang quá tải tạm thời (${testRes.status}).`
+              : "API Key Google không hợp lệ hoặc không có quyền truy cập.";
       if (!testRes.ok) {
         return res.json({
           ok: false,
           status: testRes.status,
-          error: "API Key Google không hợp lệ hoặc không có quyền truy cập.",
+          error: message,
         });
       }
       const payload = await testRes.json().catch(() => null);

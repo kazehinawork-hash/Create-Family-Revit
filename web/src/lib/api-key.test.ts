@@ -3,16 +3,20 @@ import { describe, expect, it } from "vitest";
 import {
   analyzeKeyOrInput,
   COMMAND_CODE_BASE_URL,
+  DEFAULT_GEMINI_MODEL,
   filterModels,
   groupModels,
   isApiReady,
   isModelId,
+  nextFallbackModel,
   normalizeEndpointUrl,
   pickAutoModel,
+  probeModelWithFallback,
   resolveModelName,
   resolveProviderKey,
   shouldAutoCollapse,
   shouldVerify,
+  SUGGESTED_MODELS,
   suggestedModelsFor,
   verifiedKeyFor,
 } from "./api-key";
@@ -36,6 +40,16 @@ describe("analyzeKeyOrInput", () => {
     expect(analyzeKeyOrInput("AIzaSyTEST").label).toBe("Google Gemini API");
     expect(analyzeKeyOrInput("sk-ant-123").label).toBe("Anthropic Claude API");
     expect(analyzeKeyOrInput("sk-proj-123").label).toBe("OpenAI API");
+  });
+
+  it("recognises Google AQ. keys as Gemini with an active default model", () => {
+    const info = analyzeKeyOrInput("AQ.test_placeholder_key", "https://api.openai.com/v1");
+
+    expect(info.provider).toBe("gemini");
+    expect(info.label).toBe("Google Gemini API");
+    expect(info.defaultBaseUrl).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(info.defaultModel).toBe(DEFAULT_GEMINI_MODEL);
+    expect(info.defaultModel).not.toMatch(/^gemini-2\.5-/);
   });
 });
 
@@ -83,6 +97,17 @@ describe("resolveProviderKey", () => {
     const result = resolveProviderKey(["user_abc"], "https://api.openai.com/v1");
 
     expect(result.providerKey).toBe("user_abc");
+  });
+
+  it("treats Google AQ. keys as classic provider keys", () => {
+    const result = resolveProviderKey(
+      ["AQ.test_placeholder_key", "user_abc"],
+      "https://generativelanguage.googleapis.com/v1beta",
+    );
+
+    expect(result.providerKey).toBe("AQ.test_placeholder_key");
+    expect(result.cliKey).toBe("user_abc");
+    expect(result.usesCommandCode).toBe(false);
   });
 });
 
@@ -180,6 +205,104 @@ describe("suggestedModelsFor", () => {
   it("uses the Command Code list for its label and the provider list otherwise", () => {
     expect(suggestedModelsFor("Command Code API", "openai")[0]).toBe("deepseek/deepseek-v4-flash");
     expect(suggestedModelsFor("OpenAI API", "openai")[0]).toBe("gpt-4o");
+    expect(suggestedModelsFor("Google Gemini API", "gemini")).toEqual(SUGGESTED_MODELS.gemini);
+    expect(SUGGESTED_MODELS.gemini).not.toContain("gemini-2.5-flash");
+    expect(SUGGESTED_MODELS.gemini).not.toContain("gemini-2.5-pro");
+  });
+});
+
+describe("nextFallbackModel & probeModelWithFallback", () => {
+  const geminiCatalog = ["gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.8-flash"];
+
+  it("picks the first untried suggested model present in the catalog", () => {
+    expect(
+      nextFallbackModel({
+        models: geminiCatalog,
+        suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+        tried: ["gemini-2.5-flash", "gemini-4-hydrogen"],
+      }),
+    ).toBe("gemini-3.8-flash");
+  });
+
+  it("falls back from a 404 saved/suggested model to the next working suggestion", async () => {
+    const probed: string[] = [];
+    const result = await probeModelWithFallback({
+      initialModel: "gemini-2.5-flash",
+      models: geminiCatalog,
+      suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      allowFallback: true,
+      check: async (modelId) => {
+        probed.push(modelId);
+        if (modelId === "gemini-3.8-flash") return { ok: true };
+        return { ok: false, status: 404, unavailable: true };
+      },
+    });
+
+    expect(probed).toEqual(["gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.8-flash"]);
+    expect(result).toEqual({ model: "gemini-3.8-flash", outcome: { kind: "ok" } });
+  });
+
+  it("reports 503 overloaded and 429 rate-limited without falling back or reporting wrong key", async () => {
+    const overloaded = await probeModelWithFallback({
+      initialModel: "gemini-4-hydrogen",
+      models: geminiCatalog,
+      suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      allowFallback: true,
+      check: async () => ({ ok: false, status: 503, overloaded: true }),
+    });
+    expect(overloaded).toEqual({ model: "gemini-4-hydrogen", outcome: { kind: "overloaded" } });
+
+    const rateLimited = await probeModelWithFallback({
+      initialModel: "gemini-4-hydrogen",
+      models: geminiCatalog,
+      suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      allowFallback: true,
+      check: async () => ({ ok: false, status: 429, rateLimited: true }),
+    });
+    expect(rateLimited).toEqual({ model: "gemini-4-hydrogen", outcome: { kind: "rate-limited" } });
+  });
+
+  it("reports 404 when no fallback works or when fallback is disabled", async () => {
+    const allRetired = await probeModelWithFallback({
+      initialModel: "gemini-4-hydrogen",
+      models: geminiCatalog,
+      suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      allowFallback: true,
+      check: async () => ({ ok: false, status: 404, unavailable: true }),
+    });
+    expect(allRetired.outcome).toEqual({ kind: "not-found" });
+
+    const probed: string[] = [];
+    const manualPick = await probeModelWithFallback({
+      initialModel: "gemini-2.5-flash",
+      models: geminiCatalog,
+      suggestions: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+      allowFallback: false,
+      check: async (modelId) => {
+        probed.push(modelId);
+        return { ok: false, status: 404, unavailable: true };
+      },
+    });
+    expect(probed).toEqual(["gemini-2.5-flash"]);
+    expect(manualPick).toEqual({ model: "gemini-2.5-flash", outcome: { kind: "not-found" } });
+  });
+
+  it("reports rejected on 401/403 and offline on network error", async () => {
+    const rejected = await probeModelWithFallback({
+      initialModel: "gemini-3.8-flash",
+      models: geminiCatalog,
+      check: async () => ({ ok: false, status: 403, invalidKey: true }),
+    });
+    expect(rejected.outcome).toEqual({ kind: "rejected" });
+
+    const offline = await probeModelWithFallback({
+      initialModel: "gemini-3.8-flash",
+      models: geminiCatalog,
+      check: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    expect(offline.outcome).toEqual({ kind: "offline" });
   });
 });
 

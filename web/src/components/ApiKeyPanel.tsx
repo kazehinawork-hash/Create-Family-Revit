@@ -7,11 +7,14 @@ import {
   isModelId,
   normalizeEndpointUrl,
   pickAutoModel,
+  probeModelWithFallback,
   resolveModelName,
   shouldAutoCollapse,
   shouldVerify,
   suggestedModelsFor,
   verifiedKeyFor,
+  type ModelCheckOutcome,
+  type ModelCheckResponse,
   type ModelEntry,
 } from "../lib/api-key";
 import { useI18n } from "../lib/i18n";
@@ -49,8 +52,28 @@ interface StoredConfig {
 type PanelError =
   | { kind: "rejected"; provider: string }
   | { kind: "invalid" }
+  | { kind: "model-overloaded" }
+  | { kind: "model-rate-limited" }
+  | { kind: "model-not-found" }
   | { kind: "server"; message: string }
   | { kind: "offline" };
+
+function outcomeToPanelError(outcome: Exclude<ModelCheckOutcome, { kind: "ok" }>, provider: string): PanelError {
+  switch (outcome.kind) {
+    case "overloaded":
+      return { kind: "model-overloaded" };
+    case "rate-limited":
+      return { kind: "model-rate-limited" };
+    case "not-found":
+      return { kind: "model-not-found" };
+    case "rejected":
+      return { kind: "rejected", provider: provider.replace(/ API$/, "") };
+    case "offline":
+      return { kind: "offline" };
+    case "server":
+      return { kind: "server", message: outcome.message };
+  }
+}
 
 interface PanelState {
   state: ApiKeyStatus["state"];
@@ -113,6 +136,12 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
           return t.apiKeyRejected(error.provider);
         case "invalid":
           return t.apiKeyInvalid;
+        case "model-overloaded":
+          return t.apiModelOverloaded;
+        case "model-rate-limited":
+          return t.apiModelRateLimited;
+        case "model-not-found":
+          return t.apiModelNotFound;
         case "offline":
           return t.apiConnectionFailed;
         case "server":
@@ -160,6 +189,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
   const verifiedForRef = useRef("");
   const lastStatusRef = useRef("");
   const lastRetryRef = useRef(0);
+  const probeSeqRef = useRef(0);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const modelSelectRef = useRef<HTMLSelectElement | null>(null);
   /** Key stored when the panel opened: a different one is a "new key". */
@@ -219,6 +249,21 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
   const verifyBase =
     normalizeEndpointUrl(config.baseUrl) || analyzeKeyOrInput(verifyKey, config.baseUrl).defaultBaseUrl;
 
+  const checkModelRemote = useCallback(
+    async (baseUrl: string, apiKey: string, targetModel: string): Promise<ModelCheckResponse> => {
+      const response = await fetch("/api/check-model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseUrl, apiKey, model: targetModel }),
+      });
+      if (!response.ok) {
+        return { ok: false, status: response.status };
+      }
+      return (await response.json()) as ModelCheckResponse;
+    },
+    [],
+  );
+
   // Verify only for a new (key, endpoint) pair. Re-renders, model changes and parent
   // callbacks never restart this effect; only a new pair or "Thử lại" does.
   useEffect(() => {
@@ -230,6 +275,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
     }
 
     if (!verifyKey) {
+      probeSeqRef.current += 1;
       verifiedForRef.current = "";
       setModels([]);
       setModelNames({});
@@ -243,6 +289,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
     }
 
     let cancelled = false;
+    const seq = ++probeSeqRef.current;
     // A key that was already verified stays "ok" while it is checked again.
     setPanelError(null);
     setPanel((current) =>
@@ -266,7 +313,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
           }),
         });
         const data = await response.json();
-        if (cancelled) return;
+        if (cancelled || seq !== probeSeqRef.current) return;
 
         const list = Array.isArray(data.models)
           ? (data.models as unknown[]).filter(
@@ -282,27 +329,52 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
           verifiedForRef.current = verifiedKeyFor(verifyKey, verifyBase);
           setModels(list);
           setModelNames(names);
-          setPanel({
-            state: "ok",
-            provider: String(data.provider ?? label),
-            count: list.length,
-          });
-          setPanelError(null);
 
+          const verifiedProvider = String(data.provider ?? label);
+          const latest = configRef.current;
           const mapped =
-            current.model && !isModelId(current.model)
-              ? resolveModelName(list, names, current.model)
+            latest.model && !isModelId(latest.model)
+              ? resolveModelName(list, names, latest.model)
               : null;
           const chosen =
             mapped ??
-            pickAutoModel({ models: list, saved: current.model, suggestions: suggestionsRef.current });
-          if (chosen && chosen !== current.model) saveConfigRef.current({ ...current, model: chosen });
-          if (modelRef.current !== "custom:api") onModelRef.current("custom:api");
+            pickAutoModel({ models: list, saved: latest.model, suggestions: suggestionsRef.current });
 
-          // A brand-new key folds the panel away once, after its first success.
-          if (verifyKey !== initialKeyRef.current && autoCollapsedForRef.current !== verifyKey) {
-            autoCollapsedForRef.current = verifyKey;
-            collapseIfAllowed("verified-new-key", true);
+          const { model: finalModel, outcome } = await probeModelWithFallback({
+            initialModel: chosen,
+            models: list,
+            suggestions: suggestionsRef.current,
+            allowFallback: true,
+            check: (candidate) => checkModelRemote(verifyBase, verifyKey, candidate),
+          });
+          if (cancelled || seq !== probeSeqRef.current) return;
+
+          if (finalModel && finalModel !== configRef.current.model) {
+            saveConfigRef.current({ ...configRef.current, model: finalModel });
+          }
+
+          if (outcome.kind === "ok") {
+            setPanel({
+              state: "ok",
+              provider: verifiedProvider,
+              count: list.length,
+            });
+            setPanelError(null);
+            if (modelRef.current !== "custom:api") onModelRef.current("custom:api");
+
+            // A brand-new key folds the panel away once, after its first success.
+            if (verifyKey !== initialKeyRef.current && autoCollapsedForRef.current !== verifyKey) {
+              autoCollapsedForRef.current = verifyKey;
+              collapseIfAllowed("verified-new-key", true);
+            }
+          } else {
+            setPanel({
+              state: "error",
+              provider: verifiedProvider,
+              count: list.length,
+              retryable: outcome.kind !== "rejected",
+            });
+            setPanelError(outcomeToPanelError(outcome, verifiedProvider));
           }
         } else {
           verifiedForRef.current = "";
@@ -323,7 +395,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
           );
         }
       } catch {
-        if (cancelled) return;
+        if (cancelled || seq !== probeSeqRef.current) return;
         verifiedForRef.current = "";
         setPanel({ state: "error", provider: label, count: 0, retryable: true });
         setPanelError({ kind: "offline" });
@@ -332,9 +404,10 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
 
     return () => {
       cancelled = true;
+      probeSeqRef.current += 1;
       window.clearTimeout(timer);
     };
-  }, [verifyKey, verifyBase, open, retryTick, collapseIfAllowed]);
+  }, [verifyKey, verifyBase, open, retryTick, collapseIfAllowed, checkModelRemote]);
 
 
   const groups = useMemo(() => groupModels(models, modelNames), [models, modelNames]);
@@ -398,7 +471,7 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
               {status.revalidating ? t.apiRefreshing : ""}
             </span>
           ) : status.state === "error" ? (
-            <span className="api-panel-status error">● {status.error}</span>
+            <span className="api-panel-status error" title={status.error}>● {status.error}</span>
           ) : null}
           <button type="button" className="api-panel-close" onClick={onClose} aria-label={t.apiCloseConfig}>
             ×
@@ -494,10 +567,39 @@ export function ApiKeyPanel({ model, onModel, open, onClose, onStatus }: Props) 
             ref={modelSelectRef}
             value={config.model}
             onChange={(event) => {
-              saveConfig({ ...config, model: event.target.value });
+              const nextModel = event.target.value;
+              saveConfig({ ...config, model: nextModel });
               if (model !== "custom:api") onModel("custom:api");
-              // Choosing a model is a finished action: fold the panel away.
-              collapseIfAllowed("picked");
+              if (!verifyKey || !nextModel) return;
+
+              const seq = ++probeSeqRef.current;
+              const currentProvider = status.provider || detected.label;
+              setPanelError(null);
+              setPanel({ state: "checking", provider: currentProvider, count: models.length });
+
+              void probeModelWithFallback({
+                initialModel: nextModel,
+                models,
+                suggestions,
+                allowFallback: false,
+                check: (candidate) => checkModelRemote(verifyBase, verifyKey, candidate),
+              }).then(({ outcome }) => {
+                if (seq !== probeSeqRef.current) return;
+                if (outcome.kind === "ok") {
+                  setPanel({ state: "ok", provider: currentProvider, count: models.length });
+                  setPanelError(null);
+                  // Choosing a working model is a finished action: fold the panel away.
+                  collapseIfAllowed("picked", true);
+                  return;
+                }
+                setPanel({
+                  state: "error",
+                  provider: currentProvider,
+                  count: models.length,
+                  retryable: outcome.kind !== "rejected",
+                });
+                setPanelError(outcomeToPanelError(outcome, currentProvider));
+              });
             }}
             aria-label={t.apiChooseModel}
           >

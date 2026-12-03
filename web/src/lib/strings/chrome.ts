@@ -61,6 +61,9 @@ const viDictionary = {
     `Key không đúng — kiểm tra lại key trên trang của ${provider}`,
   apiKeyInvalid: "Key không hợp lệ",
   apiConnectionFailed: "Không kết nối được — thử lại",
+  apiModelOverloaded: "Model quá tải tạm thời (503)",
+  apiModelRateLimited: "Model hết quota / giới hạn (429)",
+  apiModelNotFound: "Model không còn khả dụng (404)",
 
   // Crash fallback
   errorTitle: "Studio gặp lỗi",
@@ -118,6 +121,9 @@ export const en: Translation<typeof vi> = {
   apiKeyRejected: (provider: string) => `Wrong key — check the key on your ${provider} page`,
   apiKeyInvalid: "Invalid key",
   apiConnectionFailed: "Could not connect — try again",
+  apiModelOverloaded: "Model temporarily overloaded (503)",
+  apiModelRateLimited: "Model quota / rate limit (429)",
+  apiModelNotFound: "Model no longer available (404)",
 
   // Crash fallback
   errorTitle: "The studio hit an error",
@@ -172,6 +178,9 @@ export const zh: Translation<typeof vi> = {
   apiKeyRejected: (provider: string) => `Key 不正确——请在你的 ${provider} 页面上重新核对 key`,
   apiKeyInvalid: "Key 无效",
   apiConnectionFailed: "无法连接——请重试",
+  apiModelOverloaded: "Model 暂时过载 (503)",
+  apiModelRateLimited: "Model 配额或频率受限 (429)",
+  apiModelNotFound: "Model 已不可用 (404)",
 
   // Crash fallback
   errorTitle: "Studio 出错了",

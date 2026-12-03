@@ -81,7 +81,15 @@ export async function checkModel({ baseUrl, apiKey, model }) {
   if (status === 429) {
     return { ok: false, status, rateLimited: true, error: "Model đang bị giới hạn tần suất; chưa loại khỏi danh sách." };
   }
-  if (status === 400 || status === 404 || status === 422 || status === 503) {
+  if (status === 503) {
+    return {
+      ok: false,
+      status,
+      overloaded: true,
+      error: `Model đang quá tải tạm thời (503). ${raw.slice(0, 300)}`.trim(),
+    };
+  }
+  if (status === 400 || status === 404 || status === 422) {
     return unavailable(status, `Model không dùng được (${status}). ${raw.slice(0, 300)}`);
   }
   return {
