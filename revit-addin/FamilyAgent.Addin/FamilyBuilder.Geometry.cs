@@ -2644,6 +2644,21 @@ namespace FamilyAgent.Addin
             if (tab == null) return null;
 
             try { tab.Name = "Family Agent Connector Host"; } catch { }
+            HideConnectorHost(document, tab);
+
+            forms.Add(tab);
+            return tab;
+        }
+
+        /// <summary>
+        /// Hide the thin connector host tab both in loaded projects (all detail levels and
+        /// view directions) and in every non-template Family Editor view so it never appears
+        /// as stray geometry.
+        /// </summary>
+        private static void HideConnectorHost(Document document, Element tab)
+        {
+            if (document == null || tab == null) return;
+
             try
             {
                 if (tab is GenericForm form)
@@ -2666,15 +2681,79 @@ namespace FamilyAgent.Addin
 
             try
             {
-                document.ActiveView?.HideElements(new List<ElementId> { tab.Id });
+                var visibleParam = tab.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM);
+                if (visibleParam != null && !visibleParam.IsReadOnly) visibleParam.Set(0);
             }
             catch
             {
-                // Hiding in the active view is cosmetic; the host face remains valid.
+                // Ignore if the template does not expose IS_VISIBLE_PARAM on this form.
             }
 
-            forms.Add(tab);
-            return tab;
+            var ids = new List<ElementId> { tab.Id };
+            try
+            {
+                foreach (var view in new FilteredElementCollector(document)
+                             .OfClass(typeof(View))
+                             .Cast<View>()
+                             .Where(candidate => !candidate.IsTemplate))
+                {
+                    try
+                    {
+                        if (tab.CanBeHidden(view) && !tab.IsHidden(view))
+                        {
+                            view.HideElements(ids);
+                        }
+                    }
+                    catch
+                    {
+                        // Some system/schedule views do not support hiding elements.
+                    }
+                }
+            }
+            catch
+            {
+                try
+                {
+                    document.ActiveView?.HideElements(ids);
+                }
+                catch
+                {
+                    // Hiding in views is cosmetic; the host face remains valid.
+                }
+            }
+        }
+
+        private static Vec3d ToVec3d(XYZ point) => new Vec3d(point.X, point.Y, point.Z);
+
+        private static XYZ FaceCenter(PlanarFace face)
+        {
+            if (face == null) return XYZ.Zero;
+
+            var points = new List<Vec3d>();
+            try
+            {
+                foreach (EdgeArray loop in face.EdgeLoops)
+                {
+                    foreach (Edge edge in loop)
+                    {
+                        var tessellated = edge.Tessellate();
+                        if (tessellated == null) continue;
+                        foreach (var pt in tessellated)
+                        {
+                            points.Add(ToVec3d(pt));
+                        }
+                    }
+                    // The first loop is the outer boundary; stop before any inner loop.
+                    if (points.Count > 0) break;
+                }
+            }
+            catch
+            {
+                points.Clear();
+            }
+
+            var center = ConnectorFrame.BoundingCenter(points, ToVec3d(face.Origin));
+            return new XYZ(center.X, center.Y, center.Z);
         }
 
         private static double ConnectorValue(Num? value, double fallback, CoreParameterSet parameters)
@@ -2736,27 +2815,17 @@ namespace FamilyAgent.Addin
             reading = "centre";
             if (element == null) return target;
 
-            var best = element.Origin;
-            var bestDistance = best.DistanceTo(target);
-            if (isRound) return best;
-
-            foreach (var sx in new[] { -1.0, 1.0 })
-            {
-                foreach (var sy in new[] { -1.0, 1.0 })
-                {
-                    var point = element.Origin +
-                                widthAxis * (sx * halfWidth) +
-                                heightAxis * (sy * halfHeight);
-                    var distance = point.DistanceTo(target);
-                    if (distance >= bestDistance - 1e-9) continue;
-
-                    best = point;
-                    bestDistance = distance;
-                    reading = sx > 0 ? (sy > 0 ? "corner++" : "corner+-") : (sy > 0 ? "corner-+" : "corner--");
-                }
-            }
-
-            return best;
+            var resolved = ConnectorFrame.ResolveProfileCentre(
+                ToVec3d(element.Origin),
+                isRound,
+                ToVec3d(widthAxis),
+                ToVec3d(heightAxis),
+                halfWidth,
+                halfHeight,
+                ToVec3d(target),
+                10.0 / MmPerFoot,
+                out reading);
+            return new XYZ(resolved.X, resolved.Y, resolved.Z);
         }
 
         private static string FormatPoint(XYZ point)
@@ -2863,9 +2932,24 @@ namespace FamilyAgent.Addin
                 seen.Add(face);
             }
 
-            faces = seen
-                .OrderBy(face => Math.Abs(face.Origin.Subtract(origin).DotProduct(direction)))
+            var originVec = ToVec3d(origin);
+            var dirVec = ToVec3d(direction);
+            var ranked = seen
+                .Select(face =>
+                {
+                    var center = FaceCenter(face);
+                    var centerVec = ToVec3d(center);
+                    var planeDist = ConnectorFrame.PlaneDistance(centerVec, originVec, dirVec);
+                    var dot = face.FaceNormal.Normalize().DotProduct(direction);
+                    var totalDist = center.DistanceTo(origin);
+                    return new { face, center, planeDist, dot, totalDist };
+                })
+                .OrderBy(item => item.planeDist)
+                .ThenByDescending(item => item.dot)
+                .ThenBy(item => item.totalDist)
                 .ToList();
+
+            faces = ranked.Select(item => item.face).ToList();
 
             if (faces.Count == 0)
             {
@@ -2875,7 +2959,7 @@ namespace FamilyAgent.Addin
 
             diagnosis =
                 $"tabFaces={solid.Faces.Size}, parallel={parallel}, " +
-                $"nearest={Math.Round(Math.Abs(faces[0].Origin.Subtract(origin).DotProduct(direction)) * MmPerFoot, 2)}mm";
+                $"nearest={Math.Round(ranked[0].planeDist * MmPerFoot, 2)}mm";
             return faces;
         }
 
@@ -2937,8 +3021,13 @@ namespace FamilyAgent.Addin
                             continue;
                         }
 
-                        // Put the face origin exactly on the spec origin first.
-                        var align = origin.Subtract(candidates[0].Origin);
+                        // Put the face's geometric centre (not PlanarFace.Origin, which on tilted
+                        // extrusions can sit at a sketch datum or world-origin projection far
+                        // away from the tab) on the spec origin first.
+                        var initialFaceCenter = FaceCenter(candidates[0]);
+                        var alignVec = ConnectorFrame.TabAlignmentMove(
+                            ToVec3d(origin), ToVec3d(initialFaceCenter));
+                        var align = new XYZ(alignVec.X, alignVec.Y, alignVec.Z);
                         if (align.GetLength() > 1e-9)
                         {
                             ElementTransformUtils.MoveElement(document, tab.Id, align);
@@ -2966,7 +3055,7 @@ namespace FamilyAgent.Addin
                         // Read where Revit actually put the profile: it reports either the
                         // centre or one of the four corners, and the choice depends on the
                         // host face, so measure all five readings and keep the closest.
-                        var faceOrigin = candidates[0].Origin;
+                        var faceOrigin = FaceCenter(candidates[0]);
                         var heightAxisUnit = direction.CrossProduct(widthAxis);
                         if (heightAxisUnit.GetLength() < 1e-9) heightAxisUnit = direction.CrossProduct(XYZ.BasisZ);
                         heightAxisUnit = heightAxisUnit.Normalize();
