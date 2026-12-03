@@ -532,6 +532,87 @@ namespace FamilyAgent.SelfTest
                 Expect(axisAligned.IsAxisAligned, "tiny jitter stays on axis-aligned box host");
             });
 
+            Check("tilted 45-degree host face aligns on bounding center rather than PlanarFace.Origin", () =>
+            {
+                var cos45 = Math.Cos(Math.PI / 4.0);
+                var sin45 = Math.Sin(Math.PI / 4.0);
+                var basis = ConnectorFrame.Resolve(0, cos45, sin45);
+                Expect(!basis.IsAxisAligned, "45-degree +Y/+Z outlet must use tilted tab");
+
+                // Matches conn-port-2 on the 45-degree vertical bend cable ladder (mm).
+                var specOrigin = new Vec3d(0.0, 200.0 + 220.0 * cos45 - 50.0 * sin45, 220.0 * sin45 + 50.0 * cos45);
+                const double halfTab = 6.0;
+                const double tabThickness = 2.0;
+
+                Vec3d Corner(double su, double sv, double along) => new Vec3d(
+                    specOrigin.X + basis.WidthAxis.X * (su * halfTab) + basis.HeightAxis.X * (sv * halfTab) + basis.Direction.X * along,
+                    specOrigin.Y + basis.WidthAxis.Y * (su * halfTab) + basis.HeightAxis.Y * (sv * halfTab) + basis.Direction.Y * along,
+                    specOrigin.Z + basis.WidthAxis.Z * (su * halfTab) + basis.HeightAxis.Z * (sv * halfTab) + basis.Direction.Z * along);
+
+                var frontCorners = new[]
+                {
+                    Corner(-1, -1, 0),
+                    Corner( 1, -1, 0),
+                    Corner( 1,  1, 0),
+                    Corner(-1,  1, 0),
+                };
+                var backCorners = new[]
+                {
+                    Corner(-1, -1, -tabThickness),
+                    Corner( 1, -1, -tabThickness),
+                    Corner( 1,  1, -tabThickness),
+                    Corner(-1,  1, -tabThickness),
+                };
+
+                // Simulate Revit's PlanarFace.Origin sitting at the world origin projected onto the 45-deg plane.
+                var dotOrigin = specOrigin.X * basis.Direction.X + specOrigin.Y * basis.Direction.Y + specOrigin.Z * basis.Direction.Z;
+                var offCenterFaceOrigin = new Vec3d(
+                    dotOrigin * basis.Direction.X,
+                    dotOrigin * basis.Direction.Y,
+                    dotOrigin * basis.Direction.Z);
+                var bogusMove = ConnectorFrame.TabAlignmentMove(specOrigin, offCenterFaceOrigin);
+                var bogusLen = Math.Sqrt(bogusMove.X * bogusMove.X + bogusMove.Y * bogusMove.Y + bogusMove.Z * bogusMove.Z);
+                Expect(bogusLen > 90.0, $"expected PlanarFace.Origin drift > 90 mm on 45-deg plane, got {bogusLen:F2}");
+
+                var frontCenter = ConnectorFrame.BoundingCenter(frontCorners, offCenterFaceOrigin);
+                var backCenter = ConnectorFrame.BoundingCenter(backCorners, offCenterFaceOrigin);
+                ExpectClose(frontCenter.X, specOrigin.X, 1e-9, "front face center x");
+                ExpectClose(frontCenter.Y, specOrigin.Y, 1e-9, "front face center y");
+                ExpectClose(frontCenter.Z, specOrigin.Z, 1e-9, "front face center z");
+
+                var realMove = ConnectorFrame.TabAlignmentMove(specOrigin, frontCenter);
+                ExpectClose(realMove.X, 0.0, 1e-9, "zero alignment drift x");
+                ExpectClose(realMove.Y, 0.0, 1e-9, "zero alignment drift y");
+                ExpectClose(realMove.Z, 0.0, 1e-9, "zero alignment drift z");
+
+                var frontPlaneDist = ConnectorFrame.PlaneDistance(frontCenter, specOrigin, basis.Direction);
+                var backPlaneDist = ConnectorFrame.PlaneDistance(backCenter, specOrigin, basis.Direction);
+                Expect(frontPlaneDist < 1e-9 && Math.Abs(backPlaneDist - tabThickness) < 1e-9,
+                    "front face sits on spec origin while back face sits behind by thickness");
+
+                // ProfileCentre must stay on "centre" at specOrigin, reject bogus corners under
+                // PlanarFace.Origin drift, and still recover true rectangular corner anchors.
+                var resolvedAtOrigin = ConnectorFrame.ResolveProfileCentre(
+                    specOrigin, false, basis.WidthAxis, basis.HeightAxis, 150.0, 50.0, specOrigin, 10.0, out var readingCenter);
+                Expect(readingCenter == "centre", $"expected centre reading, got {readingCenter}");
+                ExpectClose(resolvedAtOrigin.Y, specOrigin.Y, 1e-9, "profile centre y");
+
+                ConnectorFrame.ResolveProfileCentre(
+                    offCenterFaceOrigin, false, basis.WidthAxis, basis.HeightAxis, 50.0, 50.0, specOrigin, 10.0, out var readingDrift);
+                Expect(readingDrift == "centre", $"in-plane face.Origin drift must not snap to corner, got {readingDrift}");
+
+                var anchoredAtCorner = new Vec3d(
+                    specOrigin.X - basis.WidthAxis.X * 150.0 - basis.HeightAxis.X * 50.0,
+                    specOrigin.Y - basis.WidthAxis.Y * 150.0 - basis.HeightAxis.Y * 50.0,
+                    specOrigin.Z - basis.WidthAxis.Z * 150.0 - basis.HeightAxis.Z * 50.0);
+                var recoveredCorner = ConnectorFrame.ResolveProfileCentre(
+                    anchoredAtCorner, false, basis.WidthAxis, basis.HeightAxis, 150.0, 50.0, specOrigin, 10.0, out var readingCorner);
+                Expect(readingCorner == "corner++", $"expected corner++ recovery, got {readingCorner}");
+                ExpectClose(recoveredCorner.X, specOrigin.X, 1e-9, "recovered corner x");
+                ExpectClose(recoveredCorner.Y, specOrigin.Y, 1e-9, "recovered corner y");
+                ExpectClose(recoveredCorner.Z, specOrigin.Z, 1e-9, "recovered corner z");
+            });
+
             Console.WriteLine();
             Console.WriteLine(_failures == 0 ? "All core checks passed." : $"{_failures} check(s) failed.");
             return _failures == 0 ? 0 : 1;
