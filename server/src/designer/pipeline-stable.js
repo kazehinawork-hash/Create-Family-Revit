@@ -38,6 +38,7 @@ import {
   promptWithDesignTargets,
   repairInstructions,
   replyLanguageInstruction,
+  retryTurnTimeoutMs,
   splitNewBrief,
   summarise,
   systemPrompt,
@@ -240,7 +241,10 @@ export async function designStable(options) {
       maxTurns: 1,
     };
     const callsMax = Math.max(1, config.agent.turnCallsMax);
-    const editBefore = spec && !section ? boundsOf(spec) : null;
+    const isEditTurn = Boolean(spec) && !section;
+    const basePromptChars = String(text ?? "").length;
+    const baseSpecChars = spec ? JSON.stringify(spec).length : 0;
+    const editBefore = isEditTurn ? boundsOf(spec) : null;
 
     let messages = freshMessages(text, spec, { focus: text, patch: Boolean(spec) && section });
     let patchBase = spec && section ? spec : null;
@@ -249,6 +253,7 @@ export async function designStable(options) {
     let bestAnalysis = null;
     let attempts = 0;
     let timeoutCap = Number.POSITIVE_INFINITY;
+    let timeoutOverride = null;
     let latestGaps = null;
     let nextReason = null;
     let turnExtraTurns = 0;
@@ -260,13 +265,22 @@ export async function designStable(options) {
       if (attempts > 0 && remaining <= 5000) break;
       attempts += 1;
 
-      const timeoutMs = Math.max(
-        5000,
-        Math.min(
-          turnTimeoutMs({ hasCurrentSpec: Boolean(spec) && !section, remainingMs: remaining }),
-          timeoutCap,
-        ),
-      );
+      const timeoutMs =
+        timeoutOverride !== null
+          ? Math.max(5000, Math.min(timeoutOverride, config.agent.maxTurnTimeoutMs, remaining))
+          : Math.max(
+              5000,
+              Math.min(
+                turnTimeoutMs({
+                  hasCurrentSpec: isEditTurn,
+                  promptChars: isEditTurn ? basePromptChars : 0,
+                  specChars: isEditTurn ? baseSpecChars : 0,
+                  remainingMs: remaining,
+                }),
+                timeoutCap,
+              ),
+            );
+      timeoutOverride = null;
 
       if (attempts === 1) {
         send({ type: "stage", stage: "generating", message: "Đang dựng…" });
@@ -354,12 +368,33 @@ export async function designStable(options) {
             if (sections && sections.length > 1) throw error;
           }
           budget.timeout -= 1;
-          timeoutCap = Math.max(60000, Math.round(timeoutMs / 2));
-          send({
-            type: "stage",
-            stage: "retrying",
-            message: `Hết thời gian lượt ${attempts} — thử lại với yêu cầu gọn hơn`,
-          });
+          if (isEditTurn) {
+            timeoutOverride = retryTurnTimeoutMs({
+              hasCurrentSpec: true,
+              section: false,
+              previousTimeoutMs: timeoutMs,
+              promptChars: basePromptChars,
+              specChars: baseSpecChars,
+              remainingMs: deadline - Date.now(),
+            });
+            send({
+              type: "stage",
+              stage: "retrying",
+              message: `Hết thời gian lượt ${attempts} — thử lại với thời gian chờ dài hơn`,
+            });
+          } else {
+            timeoutCap = retryTurnTimeoutMs({
+              hasCurrentSpec: false,
+              section,
+              previousTimeoutMs: timeoutMs,
+              remainingMs: deadline - Date.now(),
+            });
+            send({
+              type: "stage",
+              stage: "retrying",
+              message: `Hết thời gian lượt ${attempts} — thử lại với yêu cầu gọn hơn`,
+            });
+          }
           messages = freshMessages(`${text}\n\n${TIMEOUT_RETRY}`, spec, { focus: text });
           continue;
         }
@@ -660,10 +695,10 @@ export async function designStable(options) {
         if (!kept.ok) throw error;
 
         kept.spec.lod = level;
-        warnings.push(
-          `Chưa áp dụng được thay đổi: ${error?.message ?? error}. ` +
-            "Giữ nguyên mô hình hiện tại — gửi lại, hoặc chọn model nhanh hơn.",
-        );
+        const advice = isTimeoutError(error)
+          ? "Giữ nguyên mô hình hiện tại — nên chia yêu cầu thành các bước nhỏ hơn hoặc chọn model nhanh hơn."
+          : "Giữ nguyên mô hình hiện tại — gửi lại, hoặc chọn model nhanh hơn.";
+        warnings.push(`Chưa áp dụng được thay đổi: ${error?.message ?? error}. ${advice}`);
         console.log(`[design] edit failed, keeping the current spec: ${error?.message ?? error}`);
         outcome = { analysis: kept, attempts: 0, gaps: null, unchanged: true };
       } else {

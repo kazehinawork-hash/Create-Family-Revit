@@ -6,7 +6,7 @@ import test, { beforeEach } from "node:test";
 
 import { checkCompleteness, extractChecklistHeuristic } from "../src/checklist.js";
 import { config } from "../src/config.js";
-import { design, turnTimeoutMs } from "../src/designer.js";
+import { design, retryTurnTimeoutMs, turnTimeoutMs } from "../src/designer.js";
 import { extractTemplateOptions } from "../src/templates/cable-ladder.js";
 import { clearCachedResults } from "../src/result-cache.js";
 
@@ -419,6 +419,144 @@ test("one model turn never exceeds the hard ceiling, whatever .env says", () => 
     config.agent.stepTimeoutMs = original.step;
     config.agent.maxTurnTimeoutMs = original.max;
   }
+});
+
+test("edit turnTimeoutMs and retryTurnTimeoutMs scale with prompt and spec size within caps", () => {
+  const original = {
+    edit: config.agent.editTimeoutMs,
+    max: config.agent.maxTurnTimeoutMs,
+  };
+
+  try {
+    config.agent.editTimeoutMs = 120000;
+    config.agent.maxTurnTimeoutMs = 480000;
+
+    // Small edits keep the base 120 s budget.
+    const small = turnTimeoutMs({ hasCurrentSpec: true, promptChars: 500, specChars: 3000 });
+    assert.equal(small, 120000);
+
+    // Long edit request (~16.6k chars) on a large spec (~58k chars) scales above 120 s.
+    const large = turnTimeoutMs({ hasCurrentSpec: true, promptChars: 16600, specChars: 58000 });
+    assert.ok(large > 240000 && large <= 480000, `expected scaled timeout, got ${large}`);
+
+    // Hard ceiling and remaining total budget are still enforced.
+    assert.equal(
+      turnTimeoutMs({ hasCurrentSpec: true, promptChars: 80000, specChars: 200000 }),
+      480000,
+    );
+    assert.equal(
+      turnTimeoutMs({
+        hasCurrentSpec: true,
+        promptChars: 16600,
+        specChars: 58000,
+        remainingMs: 90000,
+      }),
+      90000,
+    );
+
+    // Edit retry never shrinks below the timed-out first turn (unlike creation/section).
+    const smallRetry = retryTurnTimeoutMs({
+      hasCurrentSpec: true,
+      section: false,
+      previousTimeoutMs: small,
+      promptChars: 500,
+      specChars: 3000,
+    });
+    assert.ok(smallRetry >= small && smallRetry <= 480000);
+
+    const largeRetry = retryTurnTimeoutMs({
+      hasCurrentSpec: true,
+      section: false,
+      previousTimeoutMs: large,
+      promptChars: 16600,
+      specChars: 58000,
+    });
+    assert.ok(largeRetry >= large && largeRetry <= 480000);
+    assert.equal(
+      retryTurnTimeoutMs({
+        hasCurrentSpec: true,
+        section: false,
+        previousTimeoutMs: large,
+        promptChars: 16600,
+        specChars: 58000,
+        remainingMs: 200000,
+      }),
+      200000,
+    );
+
+    // Creation and section retries preserve the existing half-cap with 60 s floor.
+    assert.equal(retryTurnTimeoutMs({ hasCurrentSpec: false, previousTimeoutMs: 240000 }), 120000);
+    assert.equal(
+      retryTurnTimeoutMs({ hasCurrentSpec: true, section: true, previousTimeoutMs: 120000 }),
+      60000,
+    );
+  } finally {
+    config.agent.editTimeoutMs = original.edit;
+    config.agent.maxTurnTimeoutMs = original.max;
+  }
+});
+
+test("a large edit that times out once retries with a scaled timeout (>= first attempt) and keeps no duplicate parts", async () => {
+  const baseSpec = crossSpec();
+  // Pad notes so the serialized spec is substantial (> 20k chars) without invalidating geometry.
+  const largeSpec = {
+    ...baseSpec,
+    notes: Array.from({ length: 40 }, (_, i) => `Synthetic design note #${i}: ${"x".repeat(450)}`),
+  };
+  const longPrompt =
+    "Cập nhật kích thước Ladder Width 1 thành 500 mm và giữ nguyên các thành góc.\n" +
+    "Chi tiết kiểm tra bố trí phần tử tổng thể. ".repeat(350);
+
+  const timeouts = [];
+  const result = await design({
+    prompt: longPrompt,
+    currentSpec: largeSpec,
+    lod: 300,
+    emit: () => {},
+    model: "cheap-model",
+    generate: async (_messages, options) => {
+      timeouts.push(options.timeoutMs);
+      if (timeouts.length === 1) throw new Error("Agent chạy quá 180 giây");
+      const updated = structuredClone(largeSpec);
+      updated.parameters[0].value = 500;
+      return { json: updated, text: "", usage: null };
+    },
+  });
+
+  assert.equal(timeouts.length, 2);
+  assert.ok(timeouts[0] > config.agent.editTimeoutMs, `turn 1 scaled (${timeouts[0]} ms)`);
+  assert.ok(
+    timeouts[1] >= timeouts[0],
+    `retry timeout (${timeouts[1]} ms) must not be shorter than turn 1 (${timeouts[0]} ms)`,
+  );
+  assert.equal(result.analysis.ok, true);
+  assert.equal(result.analysis.spec.parts.length, largeSpec.parts.length);
+  assert.equal(result.analysis.spec.parameters[0].value, 500);
+});
+
+test("an edit that still times out after retry keeps the current spec and advises splitting into smaller steps", async () => {
+  const spec = crossSpec();
+  const timeouts = [];
+  const result = await design({
+    prompt: "Chỉnh sửa chi tiết toàn bộ mô hình. ".repeat(200),
+    currentSpec: spec,
+    lod: 300,
+    emit: () => {},
+    model: "cheap-model",
+    generate: async (_messages, options) => {
+      timeouts.push(options.timeoutMs);
+      throw new Error("Agent chạy quá 120 giây");
+    },
+  });
+
+  assert.equal(timeouts.length, 2);
+  assert.ok(timeouts[1] >= timeouts[0]);
+  assert.equal(result.stats.unchanged, true);
+  assert.equal(result.analysis.ok, true);
+  assert.equal(result.analysis.spec.parts.length, spec.parts.length);
+  assert.ok(
+    result.stats.warnings.some((item) => /chia yêu cầu thành các bước nhỏ hơn/i.test(item)),
+  );
 });
 
 test("a creation that times out retries once before giving up", async () => {
