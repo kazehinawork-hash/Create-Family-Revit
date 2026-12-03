@@ -192,7 +192,7 @@ test("autoHeal fixes casing, missing params, materials and connector axes", () =
       },
     ],
     connectors: [
-      { id: "c1", systemType: "CableTray", directionVector: { x: 0.7, y: 0.7, z: 0 } },
+      { id: "c1", systemType: "CableTray", directionVector: { x: 1, y: 0.02, z: 0 } },
     ],
   });
 
@@ -209,4 +209,39 @@ test("autoHeal fixes casing, missing params, materials and connector axes", () =
 
   assert.deepEqual(healed.connectors[0].directionVector, { x: 1, y: 0, z: 0 });
   assert.ok(healed.notes.some((text) => text.includes("hướng connector")));
+});
+
+test("autoHeal preserves angled connector directions, snaps near-axis jitter, and leaves zero/non-finite vectors safe", () => {
+  const healed = autoHealSpec({
+    schemaVersion: "1.0",
+    name: "Elbow45",
+    category: "Cable Tray Fitting",
+    units: "mm",
+    parameters: [],
+    materials: [{ name: "Steel", color: "#888888" }],
+    parts: [
+      {
+        id: "body",
+        name: "Body",
+        material: "Steel",
+        solid: { kind: "box", origin: { x: 0, y: 0, z: 0 }, size: { x: 200, y: 200, z: 100 } },
+      },
+    ],
+    connectors: [
+      { id: "out-45-down", systemType: "CableTray", directionVector: { x: 0, y: 0.707, z: -0.707 } },
+      { id: "in-jitter", systemType: "CableTray", directionVector: { x: 0.01, y: 1, z: 0 } },
+      { id: "zero-dir", systemType: "CableTray", directionVector: { x: 0, y: 0, z: 0 } },
+      { id: "nan-dir", systemType: "CableTray", directionVector: { x: Number.NaN, y: 1, z: 0 } },
+    ],
+  });
+
+  const angled = healed.connectors[0].directionVector;
+  assert.equal(angled.x, 0);
+  assert.ok(Math.abs(angled.y - Math.SQRT1_2) < 1e-6);
+  assert.ok(Math.abs(angled.z + Math.SQRT1_2) < 1e-6);
+  assert.ok(Math.abs(Math.hypot(angled.x, angled.y, angled.z) - 1) < 1e-6);
+
+  assert.deepEqual(healed.connectors[1].directionVector, { x: 0, y: 1, z: 0 });
+  assert.deepEqual(healed.connectors[2].directionVector, { x: 0, y: 0, z: 0 });
+  assert.ok(Number.isNaN(healed.connectors[3].directionVector.x));
 });

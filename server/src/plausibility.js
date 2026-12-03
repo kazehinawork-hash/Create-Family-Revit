@@ -120,30 +120,43 @@ export function checkPlausibility(spec, { evidence = null, bounds = null, analys
     }
   }
 
-  // 3. Connectors must sit on an outer face and point outwards.
-  const center = { x: 0, y: 0, z: (size?.z ?? 0) / 2 };
+  // 3. Connectors must sit on an outer face and point outwards (checked in 3D).
+  const modelBounds = resolved?.model?.bounds;
+  const center =
+    modelBounds?.min && modelBounds?.max
+      ? {
+          x: (modelBounds.min.x + modelBounds.max.x) / 2,
+          y: (modelBounds.min.y + modelBounds.max.y) / 2,
+          z: (modelBounds.min.z + modelBounds.max.z) / 2,
+        }
+      : { x: 0, y: 0, z: (size?.z ?? 0) / 2 };
 
-  for (const connector of spec?.connectors ?? []) {
-    const direction = connector?.directionVector;
-    const origin = connector?.origin;
-    if (!direction || !origin) continue;
+  const resolvedConnectors = resolved?.model?.connectors ?? [];
+  for (const [index, rawConnector] of (spec?.connectors ?? []).entries()) {
+    if (!rawConnector?.directionVector || !rawConnector?.origin) continue;
+    const connector = resolvedConnectors[index] ?? rawConnector;
+    const direction = connector.directionVector;
+    const origin = connector.origin;
 
     const ox = numeric(origin.x);
     const oy = numeric(origin.y);
+    const oz = numeric(origin.z);
     const dx = numeric(direction.x) ?? 0;
     const dy = numeric(direction.y) ?? 0;
-    if (ox === null || oy === null) continue;
+    const dz = numeric(direction.z) ?? 0;
+    if (ox === null || oy === null || oz === null) continue;
 
     const outwardX = ox - center.x;
     const outwardY = oy - center.y;
-    const dot = outwardX * dx + outwardY * dy;
+    const outwardZ = oz - center.z;
+    const dot = outwardX * dx + outwardY * dy + outwardZ * dz;
 
-    if ((Math.abs(outwardX) > 1 || Math.abs(outwardY) > 1) && dot < 0) {
+    if ((Math.abs(outwardX) > 1 || Math.abs(outwardY) > 1 || Math.abs(outwardZ) > 1) && dot < 0) {
       issues.push({
         code: "connector-inward",
         severity: "error",
-        path: `connectors.${connector.id}`,
-        message: `Connector ${connector.id} quay vào trong thay vì hướng ra ngoài`,
+        path: `connectors.${rawConnector.id}`,
+        message: `Connector ${rawConnector.id} quay vào trong thay vì hướng ra ngoài`,
       });
     }
   }

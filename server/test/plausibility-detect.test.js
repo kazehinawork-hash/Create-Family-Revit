@@ -105,3 +105,54 @@ test("longer phrases win the product type", () => {
   assert.equal(detectProductType({ prompt: "van bướm DN150 PN16" })?.productType, "valve");
   assert.equal(detectProductType({ prompt: "quạt hướng trục Ø500" })?.productType, "fan");
 });
+
+test("plausibility checks connector orientation in 3D without flagging 45-degree downward outlets", () => {
+  const spec = {
+    schemaVersion: "1.0",
+    name: "Downward 45 Elbow",
+    category: "Cable Tray Fitting",
+    units: "mm",
+    parameters: [],
+    materials: [{ name: "Steel", color: "#888888" }],
+    parts: [
+      {
+        id: "body",
+        name: "Body",
+        material: "Steel",
+        solid: { kind: "box", origin: { x: 0, y: 0, z: -200 }, size: { x: 400, y: 400, z: 250 } },
+      },
+    ],
+    connectors: [
+      {
+        id: "in",
+        name: "In",
+        systemType: "CableTray",
+        shape: "rectangular",
+        origin: { x: 0, y: -200, z: 0 },
+        directionVector: { x: 0, y: -1, z: 0 },
+        width: 400,
+        height: 100,
+      },
+      {
+        id: "out-45-down",
+        name: "Out",
+        systemType: "CableTray",
+        shape: "rectangular",
+        // Center is z = -75, y = 0; origin is slightly negative in y (-10) but at bottom face z = -200.
+        origin: { x: 0, y: -10, z: -200 },
+        directionVector: { x: 0, y: 0.707, z: -0.707 },
+        width: 400,
+        height: 100,
+      },
+    ],
+    notes: [],
+  };
+
+  const outwardIssues = checkPlausibility(spec, { analysis: analyzeSpec(spec) });
+  assert.ok(!outwardIssues.some((issue) => issue.code === "connector-inward"), JSON.stringify(outwardIssues));
+
+  // Flipping the z component upward points into the body and must trigger connector-inward.
+  spec.connectors[1].directionVector = { x: 0, y: 0, z: 1 };
+  const inwardIssues = checkPlausibility(spec, { analysis: analyzeSpec(spec) });
+  assert.ok(inwardIssues.some((issue) => issue.code === "connector-inward"), JSON.stringify(inwardIssues));
+});

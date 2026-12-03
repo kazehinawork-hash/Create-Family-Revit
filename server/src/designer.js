@@ -7,6 +7,7 @@ import {
   condensePrompt,
   designTargetsBlock,
   lodStandard,
+  retryTurnTimeoutMs,
   splitNewBrief,
   turnTimeoutMs,
 } from "./designer/prompts.js";
@@ -20,6 +21,7 @@ export {
   designTargetsBlock,
   fillMissingParameters,
   lodStandard,
+  retryTurnTimeoutMs,
   splitNewBrief,
   turnModel,
   turnTimeoutMs,

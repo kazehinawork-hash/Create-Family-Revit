@@ -274,28 +274,66 @@ function fixPartsOutsideBounds(spec) {
   }
 }
 
-/** A connector must sit on an axis: a diagonal direction vector is never valid. */
+/**
+ * Maximum deviation angle from a cardinal axis (±X, ±Y, ±Z) that is treated as jitter
+ * and snapped onto that axis. Angled connectors (such as 45° elbows) are preserved and
+ * normalized to unit length.
+ */
+const CONNECTOR_AXIS_SNAP_DEG = 8;
+const CONNECTOR_AXIS_SNAP_MIN_COS = Math.cos((CONNECTOR_AXIS_SNAP_DEG * Math.PI) / 180);
+
 function fixConnectorAxes(spec) {
   for (const connector of spec.connectors ?? []) {
     const direction = connector?.directionVector;
     if (!direction || typeof direction !== "object") continue;
 
-    const axes = ["x", "y", "z"].map((axis) => ({
-      axis,
-      value: Number(direction[axis]) || 0,
-    }));
-    axes.sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
+    // Leave formula-driven direction vectors untouched; the geometry resolver evaluates them.
+    const rawValues = ["x", "y", "z"].map((axis) => direction[axis]);
+    if (rawValues.some((value) => typeof value === "string" && !Number.isFinite(Number(value)))) {
+      continue;
+    }
+
+    const x = Number(direction.x ?? 0);
+    const y = Number(direction.y ?? 0);
+    const z = Number(direction.z ?? 0);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+
+    const length = Math.hypot(x, y, z);
+    if (!Number.isFinite(length) || length <= 1e-6) continue;
+
+    const nx = x / length;
+    const ny = y / length;
+    const nz = z / length;
+
+    const axes = [
+      { axis: "x", value: nx },
+      { axis: "y", value: ny },
+      { axis: "z", value: nz },
+    ].sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
 
     const dominant = axes[0];
-    const offAxis = axes.slice(1).some((entry) => Math.abs(entry.value) > 1e-6);
-    if (!offAxis || Math.abs(dominant.value) < 1e-6) continue;
+    if (Math.abs(dominant.value) >= CONNECTOR_AXIS_SNAP_MIN_COS) {
+      const offAxis = axes.slice(1).some((entry) => Math.abs(entry.value) > 1e-6);
+      if (!offAxis && Math.abs(length - 1) <= 1e-6) continue;
 
-    connector.directionVector = {
-      x: dominant.axis === "x" ? Math.sign(dominant.value) : 0,
-      y: dominant.axis === "y" ? Math.sign(dominant.value) : 0,
-      z: dominant.axis === "z" ? Math.sign(dominant.value) : 0,
-    };
-    note(spec, `Đã chỉnh hướng connector ${connector.id} về đúng trục ${dominant.axis}.`);
+      connector.directionVector = {
+        x: dominant.axis === "x" ? Math.sign(dominant.value) : 0,
+        y: dominant.axis === "y" ? Math.sign(dominant.value) : 0,
+        z: dominant.axis === "z" ? Math.sign(dominant.value) : 0,
+      };
+      if (offAxis) {
+        note(spec, `Đã chỉnh hướng connector ${connector.id} về đúng trục ${dominant.axis}.`);
+      }
+      continue;
+    }
+
+    if (Math.abs(length - 1) > 1e-6) {
+      connector.directionVector = {
+        x: Math.abs(nx) <= 1e-9 ? 0 : nx,
+        y: Math.abs(ny) <= 1e-9 ? 0 : ny,
+        z: Math.abs(nz) <= 1e-9 ? 0 : nz,
+      };
+    }
   }
 }
 

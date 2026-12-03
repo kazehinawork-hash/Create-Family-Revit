@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -235,10 +234,16 @@ app.post("/api/verify-api", async (req, res) => {
       const endpoint = `${root}/models?key=${encodeURIComponent(trimmedKey)}`;
       const testRes = await fetch(endpoint, { signal: AbortSignal.timeout(8000) });
       if (!testRes.ok) {
+        const message =
+          testRes.status === 429
+            ? "Google Gemini đang giới hạn tần suất (429); thử lại sau."
+            : testRes.status >= 500
+              ? `Google Gemini đang quá tải tạm thời (${testRes.status}).`
+              : "API Key Google không hợp lệ hoặc không có quyền truy cập.";
         return res.json({
           ok: false,
           status: testRes.status,
-          error: "API Key Google không hợp lệ hoặc không có quyền truy cập.",
+          error: message,
         });
       }
       const payload = await testRes.json().catch(() => null);
@@ -890,44 +895,6 @@ app.get("/api/download-rfa", (req, res) => {
     return;
   }
   res.download(resolved);
-});
-
-app.post("/api/open-folder", (req, res) => {
-  const filePath = req.body?.path;
-  if (!filePath || typeof filePath !== "string") {
-    res.status(400).json({ ok: false, error: "Path is required" });
-    return;
-  }
-  const resolved = safeDownloadPath(filePath, [...DOWNLOAD_ROOTS, ...getBuildOutputRoots()]);
-  if (!resolved) {
-    res.status(403).json({ ok: false, error: "File is outside the allowed folders" });
-    return;
-  }
-  if (!fs.existsSync(resolved)) {
-    res.status(404).json({ ok: false, error: "File not found" });
-    return;
-  }
-
-  if (process.env.NODE_ENV !== "test") {
-    try {
-      if (process.platform === "win32") {
-        const child = spawn("explorer.exe", [`/select,${resolved}`], {
-          detached: true,
-          stdio: "ignore",
-          windowsHide: false,
-        });
-        child.unref();
-      } else if (process.platform === "darwin") {
-        spawn("open", ["-R", resolved], { detached: true, stdio: "ignore" }).unref();
-      } else {
-        spawn("xdg-open", [path.dirname(resolved)], { detached: true, stdio: "ignore" }).unref();
-      }
-    } catch {
-      /* best-effort desktop reveal */
-    }
-  }
-
-  res.json({ ok: true, folder: path.dirname(resolved) });
 });
 
 app.get("/api/download-spec", (req, res) => {

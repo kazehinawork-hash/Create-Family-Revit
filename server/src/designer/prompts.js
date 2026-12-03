@@ -602,9 +602,40 @@ export async function documentMessages(attachments, emit) {
   ];
 }
 
-export function turnTimeoutMs({ hasCurrentSpec = false, remainingMs = Infinity } = {}) {
-  const budget = hasCurrentSpec ? config.agent.editTimeoutMs : config.agent.stepTimeoutMs;
+const EDIT_PROMPT_BASE_CHARS = 2000;
+const EDIT_SPEC_BASE_CHARS = 8000;
+const EDIT_MS_PER_PROMPT_CHAR = 6;
+const EDIT_MS_PER_SPEC_CHAR = 3;
+
+export function turnTimeoutMs({
+  hasCurrentSpec = false,
+  promptChars = 0,
+  specChars = 0,
+  remainingMs = Infinity,
+} = {}) {
+  let budget = hasCurrentSpec ? config.agent.editTimeoutMs : config.agent.stepTimeoutMs;
+  if (hasCurrentSpec) {
+    const extraPrompt = Math.max(0, Number(promptChars || 0) - EDIT_PROMPT_BASE_CHARS);
+    const extraSpec = Math.max(0, Number(specChars || 0) - EDIT_SPEC_BASE_CHARS);
+    budget += extraPrompt * EDIT_MS_PER_PROMPT_CHAR + extraSpec * EDIT_MS_PER_SPEC_CHAR;
+  }
   return Math.max(5000, Math.min(budget, config.agent.maxTurnTimeoutMs, remainingMs));
+}
+
+export function retryTurnTimeoutMs({
+  hasCurrentSpec = false,
+  section = false,
+  previousTimeoutMs = 0,
+  promptChars = 0,
+  specChars = 0,
+  remainingMs = Infinity,
+} = {}) {
+  if (!hasCurrentSpec || section) {
+    return Math.max(60000, Math.round(previousTimeoutMs / 2));
+  }
+  const scaled = turnTimeoutMs({ hasCurrentSpec: true, promptChars, specChars, remainingMs });
+  const boosted = Math.round(Math.max(previousTimeoutMs, scaled) * 1.25);
+  return Math.max(5000, Math.min(boosted, config.agent.maxTurnTimeoutMs, remainingMs));
 }
 
 export function checklistRequirements(checklist) {
