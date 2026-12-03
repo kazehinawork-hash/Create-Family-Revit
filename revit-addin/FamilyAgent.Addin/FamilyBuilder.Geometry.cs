@@ -2583,41 +2583,64 @@ namespace FamilyAgent.Addin
             var oy = origin.Y * MmPerFoot;
             var oz = origin.Z * MmPerFoot;
 
-            Vec3d boxOrigin;
-            Vec3d size;
-            if (Math.Abs(direction.X) >= Math.Abs(direction.Y) &&
-                Math.Abs(direction.X) >= Math.Abs(direction.Z))
+            var basis = ConnectorFrame.Resolve(direction.X, direction.Y, direction.Z);
+            Element tab;
+            if (basis.IsAxisAligned)
             {
-                var sign = direction.X >= 0 ? 1.0 : -1.0;
-                size = new Vec3d(thickness, width, height);
-                // ResolvedSolid.Origin is the box CENTRE, so half the thickness keeps
-                // one face exactly on the connector origin with the body behind it.
-                boxOrigin = new Vec3d(ox + sign * thickness / 2.0, oy, oz - height / 2.0);
-            }
-            else if (Math.Abs(direction.Y) >= Math.Abs(direction.Z))
-            {
-                var sign = direction.Y >= 0 ? 1.0 : -1.0;
-                size = new Vec3d(width, thickness, height);
-                boxOrigin = new Vec3d(ox, oy + sign * thickness / 2.0, oz - height / 2.0);
+                Vec3d boxOrigin;
+                Vec3d size;
+                if (Math.Abs(direction.X) >= Math.Abs(direction.Y) &&
+                    Math.Abs(direction.X) >= Math.Abs(direction.Z))
+                {
+                    var sign = direction.X >= 0 ? 1.0 : -1.0;
+                    size = new Vec3d(thickness, width, height);
+                    // ResolvedSolid.Origin is the box CENTRE, so half the thickness keeps
+                    // one face exactly on the connector origin with the body behind it.
+                    boxOrigin = new Vec3d(ox + sign * thickness / 2.0, oy, oz - height / 2.0);
+                }
+                else if (Math.Abs(direction.Y) >= Math.Abs(direction.Z))
+                {
+                    var sign = direction.Y >= 0 ? 1.0 : -1.0;
+                    size = new Vec3d(width, thickness, height);
+                    boxOrigin = new Vec3d(ox, oy + sign * thickness / 2.0, oz - height / 2.0);
+                }
+                else
+                {
+                    var sign = direction.Z >= 0 ? 1.0 : -1.0;
+                    size = new Vec3d(width, height, thickness);
+                    // Z is the exception: an extrusion uses origin.Z as the BOTTOM of the box.
+                    boxOrigin = new Vec3d(ox, oy, oz - (sign >= 0 ? thickness : 0));
+                }
+
+                var solid = new ResolvedSolid
+                {
+                    Kind = "box",
+                    Origin = boxOrigin,
+                    Size = size,
+                    RotationZ = 0,
+                    CornerRadius = 0,
+                };
+
+                tab = CreateForm(document, solid, new Vec3d(0, 0, 0), true);
             }
             else
             {
-                var sign = direction.Z >= 0 ? 1.0 : -1.0;
-                size = new Vec3d(width, height, thickness);
-                // Z is the exception: an extrusion uses origin.Z as the BOTTOM of the box.
-                boxOrigin = new Vec3d(ox, oy, oz - (sign >= 0 ? thickness : 0));
+                // Tilted/angled connectors (e.g. 45-degree elbows) cannot host on an axis-aligned
+                // box; extrude a thin tab perpendicular to `direction` from `origin` backwards.
+                var u = new XYZ(basis.WidthAxis.X, basis.WidthAxis.Y, basis.WidthAxis.Z);
+                var v = new XYZ(basis.HeightAxis.X, basis.HeightAxis.Y, basis.HeightAxis.Z);
+                var plane = Plane.CreateByOriginAndBasis(origin, u, v);
+                var halfW = Ft(width / 2.0);
+                var halfH = Ft(height / 2.0);
+                var points = new List<XYZ>
+                {
+                    origin - u * halfW - v * halfH,
+                    origin + u * halfW - v * halfH,
+                    origin + u * halfW + v * halfH,
+                    origin - u * halfW + v * halfH,
+                };
+                tab = Extrude(document, plane, points, -Ft(thickness), true);
             }
-
-            var solid = new ResolvedSolid
-            {
-                Kind = "box",
-                Origin = boxOrigin,
-                Size = size,
-                RotationZ = 0,
-                CornerRadius = 0,
-            };
-
-            var tab = CreateForm(document, solid, new Vec3d(0, 0, 0), true);
             if (tab == null) return null;
 
             try { tab.Name = "Family Agent Connector Host"; } catch { }
@@ -2677,12 +2700,11 @@ namespace FamilyAgent.Addin
                 Ft(ConnectorValue(connector.Origin.X, 0, parameters)),
                 Ft(ConnectorValue(connector.Origin.Y, 0, parameters)),
                 Ft(ConnectorValue(connector.Origin.Z, 0, parameters)));
-            direction = new XYZ(
+            var basis = ConnectorFrame.Resolve(
                 ConnectorValue(connector.DirectionVector.X, 0, parameters),
                 ConnectorValue(connector.DirectionVector.Y, 0, parameters),
                 ConnectorValue(connector.DirectionVector.Z, -1, parameters));
-            if (direction.GetLength() < 1e-9) direction = new XYZ(0, 0, -1);
-            direction = direction.Normalize();
+            direction = new XYZ(basis.Direction.X, basis.Direction.Y, basis.Direction.Z);
 
             isRound = !string.Equals(
                 connector.Shape, "rectangular", StringComparison.OrdinalIgnoreCase);
@@ -2693,30 +2715,7 @@ namespace FamilyAgent.Addin
                 ? widthMm
                 : ConnectorValue(connector.Height, 200, parameters);
 
-            var up = Math.Abs(direction.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisY;
-            widthAxis = up.CrossProduct(direction);
-            if (widthAxis.GetLength() < 1e-9)
-            {
-                widthAxis = XYZ.BasisX.CrossProduct(direction);
-            }
-            if (widthAxis.GetLength() < 1e-9) widthAxis = XYZ.BasisY;
-            widthAxis = widthAxis.Normalize();
-
-            // The face width axis must stay the same for both connector directions
-            // on the same plane; do not flip it with the flow sign.
-            if (Math.Abs(widthAxis.X) >= Math.Abs(widthAxis.Y) &&
-                Math.Abs(widthAxis.X) >= Math.Abs(widthAxis.Z))
-            {
-                if (widthAxis.X < 0) widthAxis = -widthAxis;
-            }
-            else if (Math.Abs(widthAxis.Y) >= Math.Abs(widthAxis.Z))
-            {
-                if (widthAxis.Y < 0) widthAxis = -widthAxis;
-            }
-            else if (widthAxis.Z < 0)
-            {
-                widthAxis = -widthAxis;
-            }
+            widthAxis = new XYZ(basis.WidthAxis.X, basis.WidthAxis.Y, basis.WidthAxis.Z);
         }
 
         /// <summary>
@@ -2867,6 +2866,12 @@ namespace FamilyAgent.Addin
             faces = seen
                 .OrderBy(face => Math.Abs(face.Origin.Subtract(origin).DotProduct(direction)))
                 .ToList();
+
+            if (faces.Count == 0)
+            {
+                diagnosis = $"tabFaces={solid.Faces.Size}, parallel=0";
+                return faces;
+            }
 
             diagnosis =
                 $"tabFaces={solid.Faces.Size}, parallel={parallel}, " +

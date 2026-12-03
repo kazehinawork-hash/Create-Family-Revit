@@ -501,6 +501,37 @@ namespace FamilyAgent.SelfTest
                 }
             });
 
+            Check("tilted 45-degree connector keeps diagonal direction and orthonormal frame", () =>
+            {
+                var basis = ConnectorFrame.Resolve(0, 0.707, -0.707);
+                Expect(!basis.IsAxisAligned, "45-degree vector must not be treated as axis-aligned");
+                ExpectClose(basis.Direction.X, 0.0, 1e-6, "direction x");
+                ExpectClose(basis.Direction.Y, Math.Sqrt(0.5), 1e-5, "direction y");
+                ExpectClose(basis.Direction.Z, -Math.Sqrt(0.5), 1e-5, "direction z");
+
+                var dotWU =
+                    basis.WidthAxis.X * basis.Direction.X +
+                    basis.WidthAxis.Y * basis.Direction.Y +
+                    basis.WidthAxis.Z * basis.Direction.Z;
+                var dotHU =
+                    basis.HeightAxis.X * basis.Direction.X +
+                    basis.HeightAxis.Y * basis.Direction.Y +
+                    basis.HeightAxis.Z * basis.Direction.Z;
+                ExpectClose(dotWU, 0.0, 1e-6, "widthAxis orthogonal to direction");
+                ExpectClose(dotHU, 0.0, 1e-6, "heightAxis orthogonal to direction");
+
+                // Right-handed frame: WidthAxis x HeightAxis == Direction.
+                var crossX = basis.WidthAxis.Y * basis.HeightAxis.Z - basis.WidthAxis.Z * basis.HeightAxis.Y;
+                var crossY = basis.WidthAxis.Z * basis.HeightAxis.X - basis.WidthAxis.X * basis.HeightAxis.Z;
+                var crossZ = basis.WidthAxis.X * basis.HeightAxis.Y - basis.WidthAxis.Y * basis.HeightAxis.X;
+                ExpectClose(crossX, basis.Direction.X, 1e-6, "normal x");
+                ExpectClose(crossY, basis.Direction.Y, 1e-6, "normal y");
+                ExpectClose(crossZ, basis.Direction.Z, 1e-6, "normal z");
+
+                var axisAligned = ConnectorFrame.Resolve(0.01, 1.0, 0.0);
+                Expect(axisAligned.IsAxisAligned, "tiny jitter stays on axis-aligned box host");
+            });
+
             Console.WriteLine();
             Console.WriteLine(_failures == 0 ? "All core checks passed." : $"{_failures} check(s) failed.");
             return _failures == 0 ? 0 : 1;
