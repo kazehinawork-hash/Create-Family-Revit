@@ -8,7 +8,7 @@ import {
   type ParameterType,
 } from "@family/spec-core";
 import type { ModelNote, NoteDraft } from "../lib/annotations";
-import { buildFamily, downloadPortablePackage, exportMultiType, fetchHealth, openRfaFolder } from "../lib/api";
+import { buildFamily, downloadPortablePackage, exportMultiType, fetchHealth } from "../lib/api";
 import type { Units } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useStudio } from "./StudioContext";
@@ -375,7 +375,6 @@ export function useModelState({ setToast, setMobileTab }: UseModelStateOptions) 
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        void openRfaFolder(result.path);
       } else if (result.mode === "queue") {
         setToast({
           text: t.appBridgeOffTitle,

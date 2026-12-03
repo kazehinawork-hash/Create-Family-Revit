@@ -305,7 +305,7 @@ test("save, load, and delete family from library UI", async ({ page, request }) 
   }
 });
 
-test("Export RFA builds parametric RFA and opens folder when Revit bridge is connected, else falls back to 1-Click .bat with clear notice", async ({
+test("Export RFA builds parametric RFA and downloads file without opening folder when Revit bridge is connected, else falls back to 1-Click .bat with clear notice", async ({
   page,
 }) => {
   test.setTimeout(60_000);
@@ -383,12 +383,16 @@ test("Export RFA builds parametric RFA and opens folder when Revit bridge is con
   await page.getByTestId("chat-send").click();
   await expect(page.locator(".project-name")).toHaveText("Studio Flows Fixture");
 
-  // 1. Bridge ON -> clicks Xuất RFA triggers /api/build + /api/open-folder, not /api/export-portable
+  // 1. Bridge ON -> clicks Xuất RFA triggers /api/build and downloads .rfa without calling /api/open-folder
   const exportBtn = page.locator("header.topbar button", { hasText: "Xuất RFA" }).first();
   await expect(exportBtn).toHaveAttribute("title", /tham số thật/);
+  const downloadPromise = page.waitForEvent("download");
   await exportBtn.click();
   await expect.poll(() => buildHits).toBe(1);
-  await expect.poll(() => openFolderHits).toBe(1);
+  const download = await downloadPromise;
+  expect(download.suggestedFilename().toLowerCase()).toMatch(/\.rfa$/);
+  await expect(page.locator(".toast")).toContainText("studio-flows-fixture.rfa");
+  expect(openFolderHits).toBe(0);
   expect(portableHits).toBe(0);
 
   // 2. Bridge OFF -> clicks Xuất RFA falls back to 1-Click .bat and explains metadata difference
