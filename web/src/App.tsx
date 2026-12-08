@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { ChatPanel } from "./components/ChatPanel";
 import { ParameterPanel } from "./components/ParameterPanel";
 import {
@@ -54,7 +54,27 @@ function StudioWorkspace() {
   const modelState = useModelState({ setToast, setMobileTab: layout.setMobileTab });
   const chat = useDesignChat({ setServerOnline, setToast, setMobileTab: layout.setMobileTab });
   syncDefaultModelRef.current = chat.syncDefaultModel;
-  const library = useLibrary({ viewerCaptureRef, setToast });
+
+  // Switching family while the agent is building: ask, stop the run, then switch once it
+  // has finished stopping so its "Stopped" note cannot land in the family being opened.
+  const pendingSwitchRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (chat.running || !pendingSwitchRef.current) return;
+    const action = pendingSwitchRef.current;
+    pendingSwitchRef.current = null;
+    action();
+  }, [chat.running]);
+  const guardSwitch = (action: () => void) => {
+    if (!chat.running) {
+      action();
+      return;
+    }
+    if (!window.confirm(t.appConfirmSwitchWhileRunning)) return;
+    pendingSwitchRef.current = action;
+    chat.handleStop();
+  };
+
+  const library = useLibrary({ viewerCaptureRef, setToast, guardSwitch });
 
   const stageMessage = chat.stage
     ? `${chat.stage.message}${chat.elapsedLabel ? ` · ${chat.elapsedLabel}` : ""}`

@@ -38,9 +38,15 @@ import { newId, type ThumbJob, type ToastState } from "./types";
 interface UseLibraryOptions {
   viewerCaptureRef: MutableRefObject<(() => string | null) | null>;
   setToast: Dispatch<SetStateAction<ToastState | null>>;
+  /**
+   * Runs `action` now, or — when the agent is still building — only after the user
+   * confirms stopping it. Opening or resetting a family mid-run would otherwise let the
+   * late result land on the wrong family.
+   */
+  guardSwitch: (action: () => void) => void;
 }
 
-export function useLibrary({ viewerCaptureRef, setToast }: UseLibraryOptions) {
+export function useLibrary({ viewerCaptureRef, setToast, guardSwitch }: UseLibraryOptions) {
   const { t, formatDateTime } = useI18n();
   const { state, dispatch } = useStudio();
   const { spec, entries, modelNotes, currentModelId } = state;
@@ -341,7 +347,7 @@ export function useLibrary({ viewerCaptureRef, setToast }: UseLibraryOptions) {
     setRevisionsLoading(false);
   };
 
-  const handleRestoreRevision = async (stamp: string) => {
+  const restoreRevisionNow = async (stamp: string) => {
     if (!historyModelId) return;
     const revision = await fetchModelRevision(historyModelId, stamp);
     if (!revision?.spec) {
@@ -364,7 +370,7 @@ export function useLibrary({ viewerCaptureRef, setToast }: UseLibraryOptions) {
     });
   };
 
-  const handleLoadModel = async (id: string) => {
+  const loadModelNow = async (id: string) => {
     try {
       const detail = await fetchSavedModelDetail(id);
       if (detail && detail.spec) {
@@ -496,13 +502,18 @@ export function useLibrary({ viewerCaptureRef, setToast }: UseLibraryOptions) {
     }
   };
 
-  const handleNewModel = () => {
+  const newModelNow = () => {
     if (spec && !window.confirm(t.appConfirmNewModel)) return;
     dispatch({
       type: "RESET_SESSION",
       greetingEntry: { id: "seed", role: "agent", text: t.appChatGreeting },
     });
   };
+
+  const handleNewModel = () => guardSwitch(newModelNow);
+  const handleLoadModel = (id: string) => guardSwitch(() => void loadModelNow(id));
+  const handleRestoreRevision = (stamp: string) =>
+    guardSwitch(() => void restoreRevisionNow(stamp));
 
   return {
     libraryOpen,

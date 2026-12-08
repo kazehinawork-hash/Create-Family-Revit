@@ -264,7 +264,7 @@ textarea {
 }
 
 .segmented button.active {
-  background: #fff;
+  background: var(--panel);
   color: var(--ink);
   box-shadow: 0 1px 2px rgba(30, 30, 30, 0.08);
 }
@@ -2906,13 +2906,11 @@ body.resizing {
   z-index: 1000;
   min-width: 200px;
   max-width: 260px;
-  background: #ffffff;
+  background: var(--panel);
   color: var(--ink);
   border: 1px solid var(--line-strong);
   border-radius: 8px;
-  box-shadow:
-    0 8px 24px rgba(140, 149, 159, 0.28),
-    0 2px 6px rgba(140, 149, 159, 0.12);
+  box-shadow: var(--shadow-pop);
   padding: 6px;
   font-family: inherit;
   font-size: 13px;
@@ -2959,7 +2957,7 @@ body.resizing {
 
 .viewer-context-menu .menu-divider {
   height: 1px;
-  background: #e1e4e8;
+  background: var(--line);
   margin: 4px 0;
 }
 
@@ -2983,7 +2981,7 @@ body.resizing {
 }
 
 .viewer-context-menu .menu-item:hover {
-  background: #f0f3f6;
+  background: var(--surface-hover);
   color: var(--accent-ink);
 }
 
@@ -2993,7 +2991,7 @@ body.resizing {
 }
 
 .viewer-context-menu .menu-item.secondary:hover {
-  background: #f0f3f6;
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
@@ -7061,3 +7059,129 @@ input[type="checkbox"]:disabled {
     transform: none !important;
   }
 }
+
+/* ------------------------------------------------------------------
+ * Dark mode: surfaces that were hard-coded light. Each one gets theme tokens so
+ * text keeps WCAG AA contrast (>= 4.5:1) against its own background.
+ * ------------------------------------------------------------------ */
+:root[data-theme="dark"] .measure-badge,
+:root[data-theme="dark"] .viewer-status,
+:root[data-theme="dark"] .viewer-selected-chip,
+:root[data-theme="dark"] .viewer-handle-tooltip,
+:root[data-theme="dark"] .viewer-assembly-badge {
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .attachment-thumb,
+:root[data-theme="dark"] .types-btn,
+:root[data-theme="dark"] .model-name-input,
+:root[data-theme="dark"] .param-input,
+:root[data-theme="dark"] .section-value input,
+:root[data-theme="dark"] .add-form select,
+:root[data-theme="dark"] .library-sort select {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .types-btn:hover:not(:disabled),
+:root[data-theme="dark"] .types-icon:hover,
+:root[data-theme="dark"] .library-filter:hover {
+  background: var(--surface-hover);
+}
+
+:root[data-theme="dark"] .types-btn:disabled {
+  background: var(--panel);
+  color: var(--muted);
+}
+
+:root[data-theme="dark"] .types-popover,
+:root[data-theme="dark"] .types-table th,
+:root[data-theme="dark"] .types-table thead th.types-actions {
+  background: var(--panel);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .types-table td,
+:root[data-theme="dark"] .types-table td.types-actions,
+:root[data-theme="dark"] .types-value:focus {
+  background: var(--panel-2);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .types-table tr.previewing td,
+:root[data-theme="dark"] .types-table tr.previewing td.types-actions {
+  background: var(--accent-soft);
+}
+
+:root[data-theme="dark"] .types-scroll {
+  border-color: var(--line);
+}
+
+:root[data-theme="dark"] .types-chip,
+:root[data-theme="dark"] .session-usage-item,
+:root[data-theme="dark"] .msg-details pre {
+  background: var(--panel-2);
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+
+:root[data-theme="dark"] .types-warning {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .part-parity-badge.freeform,
+:root[data-theme="dark"] .unhide-all-btn,
+:root[data-theme="dark"] .badge-flow.out,
+:root[data-theme="dark"] .agent-pill.incomplete,
+:root[data-theme="dark"] .types-btn.danger {
+  background: var(--danger-soft) !important;
+  border-color: var(--danger) !important;
+  color: var(--danger) !important;
+}
+
+:root[data-theme="dark"] .part-parity-badge.multi-section {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+:root[data-theme="dark"] .part-parity-badge.native-revolve,
+:root[data-theme="dark"] .part-parity-badge.sweep,
+:root[data-theme="dark"] .connector-host-toggle.ref {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+:root[data-theme="dark"] .part-row.hidden-part {
+  background: var(--panel-2);
+}
+
+/* Chip "Chi tiết: …" and its action buttons were light-theme blue/grey. */
+:root[data-theme="dark"] .chip-action-btn {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+:root[data-theme="dark"] .viewer-selected-chip .chip-close {
+  color: var(--ink-2);
+}
+
+:root[data-theme="dark"] .viewer-selected-chip .chip-close:hover {
+  color: var(--danger);
+}
+
+/* Language / unit switch: the active segment was a white pill with light text. */
+:root[data-theme="dark"] .segmented button.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
