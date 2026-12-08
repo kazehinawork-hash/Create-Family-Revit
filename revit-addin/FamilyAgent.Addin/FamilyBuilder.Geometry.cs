@@ -2594,15 +2594,16 @@ namespace FamilyAgent.Addin
                 {
                     var sign = direction.X >= 0 ? 1.0 : -1.0;
                     size = new Vec3d(thickness, width, height);
-                    // ResolvedSolid.Origin is the box CENTRE, so half the thickness keeps
-                    // one face exactly on the connector origin with the body behind it.
-                    boxOrigin = new Vec3d(ox + sign * thickness / 2.0, oy, oz - height / 2.0);
+                    // ResolvedSolid.Origin is the box CENTRE. The tab sits BEHIND the connector
+                    // origin (inside the equipment), so the face on the origin has its outward
+                    // normal along `direction` and Revit points the connector out of the family.
+                    boxOrigin = new Vec3d(ox - sign * thickness / 2.0, oy, oz - height / 2.0);
                 }
                 else if (Math.Abs(direction.Y) >= Math.Abs(direction.Z))
                 {
                     var sign = direction.Y >= 0 ? 1.0 : -1.0;
                     size = new Vec3d(width, thickness, height);
-                    boxOrigin = new Vec3d(ox, oy + sign * thickness / 2.0, oz - height / 2.0);
+                    boxOrigin = new Vec3d(ox, oy - sign * thickness / 2.0, oz - height / 2.0);
                 }
                 else
                 {
@@ -2944,7 +2945,10 @@ namespace FamilyAgent.Addin
                     var totalDist = center.DistanceTo(origin);
                     return new { face, center, planeDist, dot, totalDist };
                 })
-                .OrderBy(item => item.planeDist)
+                // A connector faces along its host face's outward normal, so the face whose
+                // normal matches the flow direction must come first or the port points inward.
+                .OrderBy(item => item.dot > 0 ? 0 : 1)
+                .ThenBy(item => item.planeDist)
                 .ThenByDescending(item => item.dot)
                 .ThenBy(item => item.totalDist)
                 .ToList();
