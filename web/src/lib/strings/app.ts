@@ -172,6 +172,9 @@ const viDictionary = {
   appEmptyTrashFailed: (message: string) => `Dọn thùng rác thất bại: ${message}`,
 
   // New model
+  appConfirmSwitchWhileRunning:
+    "Agent đang dựng mô hình. Dừng lượt này và chuyển sang family khác? Phần đang dựng dở sẽ không được áp dụng.",
+
   appConfirmNewModel:
     "Bắt đầu mô hình mới? Hãy chắc chắn bạn đã bấm Save nếu muốn lưu mô hình hiện tại.",
 
@@ -358,6 +361,9 @@ export const en: Translation<typeof vi> = {
   appPurgeFailed: (message) => `Permanent delete failed: ${message}`,
   appEmptyTrashFailed: (message) => `Emptying the trash failed: ${message}`,
 
+  appConfirmSwitchWhileRunning:
+    "The agent is still building. Stop this run and switch to another family? The unfinished result will not be applied.",
+
   appConfirmNewModel:
     "Start a new model? Make sure you pressed Save if you want to keep the current model.",
 
@@ -530,6 +536,8 @@ export const zh: Translation<typeof vi> = {
   appRestoreFailed: (message) => `恢复失败：${message}`,
   appPurgeFailed: (message) => `永久删除失败：${message}`,
   appEmptyTrashFailed: (message) => `清空回收站失败：${message}`,
+
+  appConfirmSwitchWhileRunning: "智能体正在构建模型。要停止本次构建并切换到其他 family 吗？未完成的结果将不会应用。",
 
   appConfirmNewModel: "开始新模型？如果想保留当前模型，请确认已点击 Save。",
 
