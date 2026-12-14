@@ -613,6 +613,87 @@ namespace FamilyAgent.SelfTest
                 ExpectClose(recoveredCorner.Z, specOrigin.Z, 1e-9, "recovered corner z");
             });
 
+            Check("extrusion param plan detects symmetric, zero-based and diameter half parameters", () =>
+            {
+                var spec = SpecLoader.Load(@"{
+                    ""name"": ""Test Valve"",
+                    ""category"": ""Pipe Fitting"",
+                    ""parameters"": [
+                        { ""name"": ""Outer Diameter"", ""type"": ""Length"", ""value"": 100 },
+                        { ""name"": ""Body Length"", ""type"": ""Length"", ""value"": 200 },
+                        { ""name"": ""Flange Thickness"", ""type"": ""Length"", ""value"": 20 },
+                        { ""name"": ""Plate Width"", ""type"": ""Length"", ""value"": 150 },
+                        { ""name"": ""Plate Depth"", ""type"": ""Length"", ""value"": 120 },
+                        { ""name"": ""Finish"", ""type"": ""Material"", ""value"": ""Brass"" }
+                    ],
+                    ""parts"": [
+                        {
+                            ""id"": ""cyl-sym"",
+                            ""solid"": {
+                                ""kind"": ""cylinder"",
+                                ""axis"": ""x"",
+                                ""base"": { ""x"": ""-[Body Length]/2"", ""y"": 0, ""z"": 0 },
+                                ""radius"": ""[Outer Diameter]/2"",
+                                ""height"": ""[Body Length]""
+                            }
+                        },
+                        {
+                            ""id"": ""box-z"",
+                            ""solid"": {
+                                ""kind"": ""box"",
+                                ""origin"": { ""x"": 0, ""y"": 0, ""z"": 0 },
+                                ""size"": { ""x"": ""[Plate Width]"", ""y"": ""[Plate Depth]"", ""z"": ""[Flange Thickness]"" }
+                            }
+                        },
+                        {
+                            ""id"": ""prism-xz"",
+                            ""solid"": {
+                                ""kind"": ""prism"",
+                                ""plane"": ""xz"",
+                                ""points"": [[0, 0], [50, 0], [50, 50]],
+                                ""from"": ""-[Plate Depth]/2"",
+                                ""to"": ""[Plate Depth]/2""
+                            }
+                        }
+                    ],
+                    ""connectors"": [
+                        {
+                            ""id"": ""p1"",
+                            ""systemType"": ""Hydronic Supply"",
+                            ""shape"": ""round"",
+                            ""origin"": { ""x"": -100, ""y"": 0, ""z"": 0 },
+                            ""directionVector"": { ""x"": -1, ""y"": 0, ""z"": 0 },
+                            ""diameter"": ""[Outer Diameter]""
+                        }
+                    ]
+                }");
+
+                var parameters = ParameterResolver.Resolve(spec);
+                Expect(parameters.ByKey["Finish"].Text == "Brass", "material parameter keeps text name");
+                var model = GeometryResolver.Resolve(spec, parameters);
+
+                var cylPlan = ExtrusionParamPlan.AnalyzeExtrusionOffsets(spec.Parts[0].Solid, model.Parts[0].Solid, parameters);
+                Expect(cylPlan != null && cylPlan.CanAssociate && cylPlan.SketchAtZero, "symmetric cylinder associates");
+                Expect(cylPlan.StartParam == "Body Length Neg Half" && cylPlan.EndParam == "Body Length Half",
+                    $"unexpected cylinder start/end params: {cylPlan.StartParam} / {cylPlan.EndParam}");
+
+                var boxPlan = ExtrusionParamPlan.AnalyzeExtrusionOffsets(spec.Parts[1].Solid, model.Parts[1].Solid, parameters);
+                Expect(boxPlan != null && boxPlan.CanAssociate && boxPlan.EndParam == "Flange Thickness" && boxPlan.StartParam == null,
+                    "zero-based box associates EndParam to Flange Thickness");
+
+                var prismPlan = ExtrusionParamPlan.AnalyzeExtrusionOffsets(spec.Parts[2].Solid, model.Parts[2].Solid, parameters);
+                Expect(prismPlan != null && prismPlan.CanAssociate && prismPlan.NormalAxis == "y",
+                    "symmetric xz prism associates along y");
+
+                var halfReqs = ExtrusionParamPlan.CollectDerivedHalfRequirements(spec, parameters);
+                var bodyReq = halfReqs.Find(r => r.SourceParam == "Body Length");
+                var odReq = halfReqs.Find(r => r.SourceParam == "Outer Diameter");
+                var depthReq = halfReqs.Find(r => r.SourceParam == "Plate Depth");
+                Expect(bodyReq != null && bodyReq.NeedsHalf && bodyReq.NeedsNegHalf, "Body Length needs Half and Neg Half");
+                Expect(odReq != null && odReq.NeedsHalf && !odReq.NeedsNegHalf, "Outer Diameter needs Half for circle & connector");
+                Expect(depthReq != null && depthReq.NeedsHalf && depthReq.NeedsNegHalf, "Plate Depth needs Half and Neg Half");
+            });
+
             Console.WriteLine();
             Console.WriteLine(_failures == 0 ? "All core checks passed." : $"{_failures} check(s) failed.");
             return _failures == 0 ? 0 : 1;

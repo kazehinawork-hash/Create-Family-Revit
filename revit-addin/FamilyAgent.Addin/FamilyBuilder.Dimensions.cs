@@ -124,7 +124,8 @@ namespace FamilyAgent.Addin
             IList<Element> forms,
             IDictionary<long, ResolvedPart> partByForm,
             out HashSet<string> lockedFormAxes,
-            List<string> warnings)
+            List<string> warnings,
+            ISet<string> associatedFormAxes = null)
         {
             lockedFormAxes = new HashSet<string>(StringComparer.Ordinal);
             if (forms == null || forms.Count == 0) return 0;
@@ -164,6 +165,14 @@ namespace FamilyAgent.Addin
 
                     foreach (PlaneAxis axis in new[] { PlaneAxis.X, PlaneAxis.Y, PlaneAxis.Z })
                     {
+                        if (associatedFormAxes != null &&
+                            associatedFormAxes.Contains($"{form.Id.Value}:{axis}"))
+                        {
+                            // Extrusion start/end parameters already drive this axis natively.
+                            lockedFormAxes.Add($"{form.Id.Value}:{axis}");
+                            continue;
+                        }
+
                         var view = axis == PlaneAxis.Z ? skeleton.Elevation : skeleton.Plan;
                         if (view == null) continue;
 
@@ -191,8 +200,9 @@ namespace FamilyAgent.Addin
 
                             try
                             {
-                                document.FamilyCreate.NewAlignment(
+                                var alignment = document.FamilyCreate.NewAlignment(
                                     view, candidate.Plane.GetReference(), candidate.Face.Reference);
+                                if (alignment != null) alignment.IsLocked = true;
                                 skeleton.Constraints.Connect(planeKey, faceKey);
                                 candidate.Entry.Used = true;
                                 lockedFormAxes.Add($"{form.Id.Value}:{axis}");
@@ -374,7 +384,8 @@ namespace FamilyAgent.Addin
             CoreParameterSet parameters,
             HashSet<string> lockedFormAxes,
             out HashSet<string> solved,
-            List<string> warnings)
+            List<string> warnings,
+            ISet<string> associatedParams = null)
         {
             solved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (skeleton == null || forms == null || forms.Count == 0) return 0;
@@ -435,6 +446,7 @@ namespace FamilyAgent.Addin
                         if (!IsType(parameter.Type, "Length")) continue;
                         if (!parameter.Number.HasValue) continue;
                         if (solved.Contains(parameter.Name)) continue;
+                        if (associatedParams != null && associatedParams.Contains(parameter.Name)) continue;
 
                         var value = Math.Abs(parameter.Number.Value);
                         if (value < 1) continue;
@@ -573,10 +585,42 @@ namespace FamilyAgent.Addin
             return created;
         }
 
+        private static View ViewForAxis(Document document, PlaneAxis axis, PlaneSkeleton skeleton)
+        {
+            if (axis == PlaneAxis.Z) return skeleton?.Plan ?? FindView(document, ViewType.FloorPlan);
+
+            var vector = axis == PlaneAxis.X ? XYZ.BasisX : XYZ.BasisY;
+            foreach (var view in new FilteredElementCollector(document)
+                         .OfClass(typeof(View))
+                         .Cast<View>())
+            {
+                if (view.IsTemplate || view.ViewType != ViewType.Elevation) continue;
+                try
+                {
+                    if (Math.Abs(Math.Abs(view.ViewDirection.DotProduct(vector)) - 1.0) < 1e-6)
+                        return view;
+                }
+                catch { }
+            }
+
+            return null;
+        }
+
+        private sealed class RadialCircleGroup
+        {
+            public string PartId;
+            public PlaneAxis Axis;
+            public double Radius;
+            public XYZ Center;
+            public List<(Reference Reference, XYZ Origin)> Arcs = new List<(Reference, XYZ)>();
+        }
+
         /// <summary>
-        /// Radii cannot be measured face-to-face: a circle needs a radial dimension. This
-        /// finds the circular edges of blends and cylinders whose radius matches a base
-        /// length parameter, then labels them so the parameter drives the profile.
+        /// Radii cannot be measured face-to-face: a circle needs radial dimensions. Following
+        /// MCP Revit's LinkDiameter pattern, this inspects extrusion sketch arcs first (falling
+        /// back to solid edges), supports all 3 axes via ViewForAxis, handles both direct radius
+        /// parameters and diameter parameters (via "&lt;Param&gt; Half"), and labels every arc in a
+        /// split two-arc circle so both halves flex together.
         /// </summary>
         private static int CreateRadialDimensions(
             Document document,
@@ -584,9 +628,11 @@ namespace FamilyAgent.Addin
             IList<Element> forms,
             CoreParameterSet parameters,
             HashSet<string> solved,
-            List<string> warnings)
+            List<string> warnings,
+            FamilySpec spec = null,
+            IDictionary<long, ResolvedPart> partByForm = null)
         {
-            if (skeleton == null || skeleton.Plan == null || forms == null || forms.Count == 0) return 0;
+            if (skeleton == null || forms == null || forms.Count == 0) return 0;
 
             var candidates = parameters.Ordered
                 .Where(parameter =>
@@ -597,13 +643,101 @@ namespace FamilyAgent.Addin
                 .ToList();
             if (candidates.Count == 0) return 0;
 
+            var dependencies = spec != null
+                ? ParameterPartDependencies(spec)
+                : new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
             var options = new Options { ComputeReferences = true, DetailLevel = ViewDetailLevel.Fine };
-            var circles = new List<(Reference Reference, double Radius, XYZ Point)>();
+            var groups = new List<RadialCircleGroup>();
+            var groupIndex = new Dictionary<string, RadialCircleGroup>(StringComparer.Ordinal);
+
+            void AddArcCandidate(string partId, Arc arc, Reference reference)
+            {
+                if (arc == null || reference == null) return;
+                var n = arc.Normal;
+                PlaneAxis axis;
+                if (Math.Abs(Math.Abs(n.Z) - 1.0) < 0.01) axis = PlaneAxis.Z;
+                else if (Math.Abs(Math.Abs(n.X) - 1.0) < 0.01) axis = PlaneAxis.X;
+                else if (Math.Abs(Math.Abs(n.Y) - 1.0) < 0.01) axis = PlaneAxis.Y;
+                else return;
+
+                var c = arc.Center;
+                var key = string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "{0}|{1}|{2:F3}|{3:F3}|{4:F3}|{5:F3}",
+                    partId ?? string.Empty,
+                    axis,
+                    c.X,
+                    c.Y,
+                    c.Z,
+                    arc.Radius);
+
+                if (!groupIndex.TryGetValue(key, out var group))
+                {
+                    group = new RadialCircleGroup
+                    {
+                        PartId = partId,
+                        Axis = axis,
+                        Radius = arc.Radius,
+                        Center = c,
+                    };
+                    groupIndex[key] = group;
+                    groups.Add(group);
+                }
+
+                XYZ point;
+                try { point = arc.Evaluate(0.5, true); }
+                catch
+                {
+                    try { point = arc.Evaluate(0.0, true); }
+                    catch { point = c; }
+                }
+                var radialDir = (point - c);
+                var origin = radialDir.GetLength() > 1e-6
+                    ? c + radialDir.Normalize() * (arc.Radius * 1.4)
+                    : point;
+
+                if (group.Arcs.Count < 2)
+                {
+                    group.Arcs.Add((reference, origin));
+                }
+            }
 
             foreach (var form in forms)
             {
                 var solidForm = form as GenericForm;
                 if (solidForm == null || !solidForm.IsSolid) continue;
+
+                string partId = null;
+                if (partByForm != null && partByForm.TryGetValue(form.Id.Value, out var sourcePart))
+                {
+                    partId = sourcePart.Id;
+                }
+
+                if (!string.IsNullOrEmpty(partId) &&
+                    partId.StartsWith("connector-host-", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var foundInSketch = false;
+                if (form is Extrusion extrusion && extrusion.Sketch != null)
+                {
+                    try
+                    {
+                        foreach (var id in extrusion.Sketch.GetAllElements())
+                        {
+                            var curveElement = document.GetElement(id) as CurveElement;
+                            var arc = curveElement?.GeometryCurve as Arc;
+                            if (arc == null || arc.Reference == null) continue;
+                            AddArcCandidate(partId, arc, arc.Reference);
+                            foundInSketch = true;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (foundInSketch) continue;
 
                 GeometryElement geometry;
                 try { geometry = form.get_Geometry(options); } catch { continue; }
@@ -624,49 +758,81 @@ namespace FamilyAgent.Addin
                         var arc = curve as Arc;
                         if (arc == null) continue;
 
-                        // Only circles in plan can take a radial dimension in the plan view.
-                        if (Math.Abs(Math.Abs(arc.Normal.Z) - 1) > 0.01) continue;
-
-                        XYZ point;
-                        try { point = arc.Evaluate(0.0, true); } catch { continue; }
-                        circles.Add((edge.Reference, arc.Radius, point));
+                        AddArcCandidate(partId, arc, edge.Reference);
                     }
                 }
             }
 
-            if (circles.Count == 0) return 0;
+            if (groups.Count == 0) return 0;
 
             var created = 0;
 
             foreach (var parameter in candidates)
             {
-                var target = Ft(Math.Abs(parameter.Number.Value));
-                var match = circles.FirstOrDefault(circle =>
-                    Math.Abs(circle.Radius - target) < 0.5 / MmPerFoot);
-                if (match.Reference == null) continue;
+                var valueAbs = Math.Abs(parameter.Number.Value);
+                var directTarget = Ft(valueAbs);
+                var halfTarget = Ft(valueAbs / 2.0);
+                var halfParam = FindParameter(document.FamilyManager, parameter.Name + " Half");
 
-                var familyParameter = FindParameter(document.FamilyManager, parameter.Name);
-                if (familyParameter == null) continue;
+                dependencies.TryGetValue(parameter.Name, out var targetParts);
+                var orderedGroups = targetParts != null && targetParts.Count > 0
+                    ? groups.OrderByDescending(g => !string.IsNullOrEmpty(g.PartId) && targetParts.Contains(g.PartId)).ToList()
+                    : groups;
+
+                RadialCircleGroup match = null;
+                Autodesk.Revit.DB.FamilyParameter labelParam = null;
+
+                foreach (var group in orderedGroups)
+                {
+                    if (ViewForAxis(document, group.Axis, skeleton) == null) continue;
+                    if (Math.Abs(group.Radius - directTarget) < 0.5 / MmPerFoot)
+                    {
+                        match = group;
+                        labelParam = FindParameter(document.FamilyManager, parameter.Name);
+                        break;
+                    }
+                    if (halfParam != null && Math.Abs(group.Radius - halfTarget) < 0.5 / MmPerFoot)
+                    {
+                        match = group;
+                        labelParam = halfParam;
+                        break;
+                    }
+                }
+
+                if (match == null || labelParam == null || match.Arcs.Count == 0) continue;
+                var view = ViewForAxis(document, match.Axis, skeleton);
+                if (view == null) continue;
 
                 try
                 {
-                    using (var step = new Transaction(document, "Family Agent — radial dimension"))
+                    using (var step = SilentTransaction(
+                               document, "Family Agent — radial dimension", new FailureCollector()))
                     {
                         step.Start();
 
-                        var dimension = document.FamilyCreate.NewRadialDimension(
-                            skeleton.Plan,
-                            match.Reference,
-                            match.Point);
-
-                        if (dimension == null)
+                        var addedAll = true;
+                        foreach (var arcItem in match.Arcs)
                         {
-                            step.RollBack();
-                            continue;
+                            var dimension = document.FamilyCreate.NewRadialDimension(
+                                view,
+                                arcItem.Reference,
+                                arcItem.Origin);
+
+                            if (dimension == null)
+                            {
+                                addedAll = false;
+                                break;
+                            }
+
+                            dimension.FamilyLabel = labelParam;
+                            if (dimension.FamilyLabel == null)
+                            {
+                                addedAll = false;
+                                break;
+                            }
                         }
 
-                        dimension.FamilyLabel = familyParameter;
-                        if (dimension.FamilyLabel == null)
+                        if (!addedAll)
                         {
                             step.RollBack();
                             continue;
@@ -689,6 +855,73 @@ namespace FamilyAgent.Addin
             }
 
             return created;
+        }
+
+        /// <summary>
+        /// Sets BuiltInParameter.ELEM_REFERENCE_NAME ("Is Reference") after all dimensions
+        /// have been created. Creating a dimension resets a reference plane to Weak Reference,
+        /// so applying the semantic role last keeps the exported .rfa alignable in projects.
+        /// </summary>
+        private static void ApplyReferencePlaneRoles(
+            Document document,
+            PlaneSkeleton skeleton,
+            List<string> warnings)
+        {
+            if (document == null || skeleton == null || skeleton.Planes.Count == 0) return;
+
+            try
+            {
+                using (var transaction = SilentTransaction(
+                           document, "Family Agent — reference plane roles", new FailureCollector()))
+                {
+                    transaction.Start();
+
+                    foreach (var entry in skeleton.Planes)
+                    {
+                        var plane = entry?.Plane;
+                        if (plane == null || !plane.IsValidObject) continue;
+
+                        int role;
+                        var name = (plane.Name ?? string.Empty).Trim();
+                        if (string.Equals(name, "Center (Left/Right)", StringComparison.OrdinalIgnoreCase))
+                        {
+                            role = 1; // Center Left/Right
+                        }
+                        else if (string.Equals(name, "Center (Front/Back)", StringComparison.OrdinalIgnoreCase))
+                        {
+                            role = 4; // Center Front/Back
+                        }
+                        else if (string.Equals(name, "Ref. Level", StringComparison.OrdinalIgnoreCase))
+                        {
+                            role = 7; // Center Elevation
+                        }
+                        else if (entry.Drives || entry.Used)
+                        {
+                            role = 13; // Strong Reference
+                        }
+                        else
+                        {
+                            role = 14; // Weak Reference
+                        }
+
+                        try
+                        {
+                            var param = plane.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME);
+                            if (param != null && !param.IsReadOnly)
+                            {
+                                param.Set(role);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    transaction.Commit();
+                }
+            }
+            catch (Exception ex)
+            {
+                warnings?.Add($"Reference plane roles notice: {ex.Message}");
+            }
         }
 
         private static void CollectAllFaces(

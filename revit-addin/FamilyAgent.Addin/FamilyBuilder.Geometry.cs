@@ -24,8 +24,42 @@ namespace FamilyAgent.Addin
             IDictionary<long, ResolvedPart> partByForm,
             List<string> failedParts)
         {
+            return CreateGeometry(
+                document,
+                null,
+                model,
+                parameters,
+                materials,
+                warnings,
+                partByForm,
+                failedParts,
+                null,
+                null);
+        }
+
+        private static List<Element> CreateGeometry(
+            Document document,
+            FamilySpec spec,
+            ResolvedModel model,
+            CoreParameterSet parameters,
+            IDictionary<string, MaterialDef> materials,
+            List<string> warnings,
+            IDictionary<long, ResolvedPart> partByForm,
+            List<string> failedParts,
+            ISet<string> associatedFormAxes,
+            ISet<string> associatedParams)
+        {
             var forms = new List<Element>();
             var materialCache = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
+            var rawPartById = new Dictionary<string, FamilyPart>(StringComparer.OrdinalIgnoreCase);
+            if (spec?.Parts != null)
+            {
+                foreach (var rawPart in spec.Parts)
+                {
+                    if (rawPart == null || string.IsNullOrWhiteSpace(rawPart.Id)) continue;
+                    if (!rawPartById.ContainsKey(rawPart.Id)) rawPartById[rawPart.Id] = rawPart;
+                }
+            }
 
             void AddBody(Element body, ResolvedPart part, string name, string failureLabel)
             {
@@ -111,7 +145,15 @@ namespace FamilyAgent.Addin
                             // still leaves the part visible instead of losing it.
                         }
 
+                        var offsetPlan = part.ArrayCount <= 1 &&
+                                         !string.IsNullOrWhiteSpace(part.Id) &&
+                                         rawPartById.TryGetValue(part.Id, out var rawPart) &&
+                                         rawPart.Solid != null
+                            ? ExtrusionParamPlan.AnalyzeExtrusionOffsets(rawPart.Solid, part.Solid, parameters)
+                            : null;
+
                         Element body;
+                        var usedOffsetPlan = false;
                         if (CanCreateNativePrismExtrusion(
                                 part, out var prismOuter, out var prismHoles, warnings))
                         {
@@ -120,7 +162,8 @@ namespace FamilyAgent.Addin
                             try
                             {
                                 body = CreateNativeMultiHolePrismForm(
-                                    document, part, offset, true, prismOuter, prismHoles);
+                                    document, part, offset, true, prismOuter, prismHoles, offsetPlan);
+                                usedOffsetPlan = offsetPlan != null && body is Extrusion;
                             }
                             catch
                             {
@@ -133,7 +176,8 @@ namespace FamilyAgent.Addin
                             // is extruded as a SINGLE native Revit Extrusion with 1 outer loop and multiple inner loops!
                             try
                             {
-                                body = CreateNativeMultiHoleFlangeForm(document, part, offset, true);
+                                body = CreateNativeMultiHoleFlangeForm(document, part, offset, true, offsetPlan);
+                                usedOffsetPlan = offsetPlan != null && body is Extrusion;
                             }
                             catch
                             {
@@ -146,7 +190,7 @@ namespace FamilyAgent.Addin
                             // the only shape whose faces can be locked to reference planes.
                             // Voids cut every form they touch, so only use them when the cut
                             // stays inside this part; the boolean covers the rest.
-                            body = TryCreateVoidCutBody(document, part, offset, warnings) ??
+                            body = TryCreateVoidCutBody(document, part, offset, warnings, offsetPlan, out usedOffsetPlan) ??
                                    CreateBooleanBody(document, part, offset, warnings);
                         }
                         else if (hasInnerRadius)
@@ -154,7 +198,8 @@ namespace FamilyAgent.Addin
                             // A hollow cylinder (pipe, collar, flange sleeve) can be created directly as a
                             // native Revit Extrusion with concentric outer and inner loops, keeping it parametric
                             // and lightweight without resorting to a FreeFormElement.
-                            body = CreateHollowCylinderForm(document, part.Solid, offset, true);
+                            body = CreateHollowCylinderForm(document, part.Solid, offset, true, offsetPlan);
+                            usedOffsetPlan = offsetPlan != null && body is Extrusion;
                         }
                         else
                         {
@@ -163,7 +208,22 @@ namespace FamilyAgent.Addin
                             body = part.Solid.Kind == "frustum" && IsProfileFrustum(part.Solid)
                                 ? CreateFrustumRevolve(document, part.Solid, offset, warnings)
                                 : null;
-                            body = body ?? CreateForm(document, part.Solid, offset, true);
+                            if (body == null)
+                            {
+                                body = CreateForm(document, part.Solid, offset, true, offsetPlan);
+                                usedOffsetPlan = offsetPlan != null && body is Extrusion;
+                            }
+                        }
+
+                        if (usedOffsetPlan && body is Extrusion builtExtrusion)
+                        {
+                            AssociateExtrusionOffsets(
+                                document,
+                                builtExtrusion,
+                                offsetPlan,
+                                associatedFormAxes,
+                                associatedParams,
+                                warnings);
                         }
 
                         AddBody(body, part, displayName, label);
@@ -298,8 +358,11 @@ namespace FamilyAgent.Addin
             Document document,
             ResolvedPart part,
             Vec3d offset,
-            List<string> warnings)
+            List<string> warnings,
+            ExtrusionOffsetPlan offsetPlan,
+            out bool usedOffsetPlan)
         {
+            usedOffsetPlan = false;
             if (part.Solid.Kind != "prism" && part.Solid.Kind != "box") return null;
             if (part.Cuts.Count == 0) return null;
             if (!CutsStayInside(part)) return null;
@@ -307,7 +370,8 @@ namespace FamilyAgent.Addin
             Element body;
             try
             {
-                body = CreateForm(document, part.Solid, offset, true);
+                body = CreateForm(document, part.Solid, offset, true, offsetPlan);
+                usedOffsetPlan = offsetPlan != null && body is Extrusion;
             }
             catch (Exception ex)
             {
@@ -588,19 +652,117 @@ namespace FamilyAgent.Addin
             }
         }
 
-        private static Element CreateForm(Document document, ResolvedSolid solid, Vec3d offset, bool isSolid)
+        private static Element CreateForm(
+            Document document,
+            ResolvedSolid solid,
+            Vec3d offset,
+            bool isSolid,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             switch (solid.Kind)
             {
-                case "box": return CreateBoxForm(document, solid, offset, isSolid);
-                case "cylinder": return CreateCylinderForm(document, solid, offset, solid.Radius, isSolid, false);
+                case "box": return CreateBoxForm(document, solid, offset, isSolid, offsetPlan);
+                case "cylinder": return CreateCylinderForm(document, solid, offset, solid.Radius, isSolid, false, offsetPlan);
                 case "frustum": return CreateFrustumForm(document, solid, offset, isSolid);
                 case "bend": return CreateBendForm(document, solid, offset, isSolid);
-                case "prism": return CreatePrismForm(document, solid, offset, isSolid);
+                case "prism": return CreatePrismForm(document, solid, offset, isSolid, offsetPlan);
                 case "loft": return CreateLoftForm(document, solid, offset, isSolid);
                 case "revolve": return CreateRevolutionForm(document, solid, offset, isSolid);
                 case "tube": return CreateTubeForm(document, solid, offset, isSolid);
                 default: return null;
+            }
+        }
+
+        private static Extrusion CreateExtrusionWithOffsets(
+            Document document,
+            bool isSolid,
+            CurveArrArray profile,
+            SketchPlane sketchPlane,
+            double startFt,
+            double endFt)
+        {
+            // Revit refuses a zero or tiny NewExtrusion depth even when start is negative and end is 0:
+            // create with a safe non-zero depth first, then apply the real start and end offsets.
+            var createFt = Math.Abs(endFt) < Ft(1.0)
+                ? (endFt < 0 ? -Ft(1.0) : Ft(1.0))
+                : endFt;
+            var extrusion = document.FamilyCreate.NewExtrusion(isSolid, profile, sketchPlane, createFt);
+            if (extrusion == null) return null;
+
+            if (Math.Abs(startFt) > 1e-12)
+            {
+                var pStart = extrusion.get_Parameter(BuiltInParameter.EXTRUSION_START_PARAM);
+                if (pStart != null && !pStart.IsReadOnly) pStart.Set(startFt);
+            }
+
+            if (Math.Abs(createFt - endFt) > 1e-12)
+            {
+                var pEnd = extrusion.get_Parameter(BuiltInParameter.EXTRUSION_END_PARAM);
+                if (pEnd != null && !pEnd.IsReadOnly) pEnd.Set(endFt);
+            }
+
+            return extrusion;
+        }
+
+        private static void AssociateExtrusionOffsets(
+            Document document,
+            Extrusion extrusion,
+            ExtrusionOffsetPlan plan,
+            ISet<string> associatedFormAxes,
+            ISet<string> associatedParams,
+            List<string> warnings)
+        {
+            if (document == null || extrusion == null || plan == null || !plan.CanAssociate) return;
+
+            var manager = document.FamilyManager;
+            var associatedAny = false;
+
+            bool TryAssociateOffset(BuiltInParameter bip, string paramName)
+            {
+                if (string.IsNullOrWhiteSpace(paramName)) return false;
+                var familyParam = FindParameter(manager, paramName);
+                if (familyParam == null) return false;
+                var elemParam = extrusion.get_Parameter(bip);
+                if (elemParam == null || !manager.CanElementParameterBeAssociated(elemParam)) return false;
+                try
+                {
+                    manager.AssociateElementParameterToFamilyParameter(elemParam, familyParam);
+                    associatedParams?.Add(familyParam.Definition?.Name ?? paramName);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    warnings?.Add($"Could not associate extrusion offset \"{paramName}\": {ex.Message}");
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(plan.StartParam))
+            {
+                associatedAny |= TryAssociateOffset(BuiltInParameter.EXTRUSION_START_PARAM, plan.StartParam);
+            }
+
+            if (!string.IsNullOrWhiteSpace(plan.EndParam))
+            {
+                associatedAny |= TryAssociateOffset(BuiltInParameter.EXTRUSION_END_PARAM, plan.EndParam);
+            }
+
+            if (associatedAny)
+            {
+                if (!string.IsNullOrWhiteSpace(plan.BaseParamForDerived))
+                {
+                    associatedParams?.Add(plan.BaseParamForDerived);
+                }
+
+                if (associatedFormAxes != null && extrusion.Id != ElementId.InvalidElementId)
+                {
+                    var axisKey = string.Equals(plan.NormalAxis, "x", StringComparison.OrdinalIgnoreCase)
+                        ? PlaneAxis.X
+                        : string.Equals(plan.NormalAxis, "y", StringComparison.OrdinalIgnoreCase)
+                            ? PlaneAxis.Y
+                            : PlaneAxis.Z;
+                    associatedFormAxes.Add($"{extrusion.Id.Value}:{axisKey}");
+                }
             }
         }
 
@@ -624,6 +786,50 @@ namespace FamilyAgent.Addin
         /// sketch profile, so a grille or flange can be one native form instead of a stack
         /// of global void cuts.
         /// </summary>
+        private static Extrusion ExtrudeWithOffsets(
+            Document document,
+            Plane plane,
+            IList<XYZ> points,
+            IList<IList<XYZ>> holes,
+            double startFt,
+            double endFt,
+            bool isSolid)
+        {
+            var sketchPlane = SketchPlane.Create(document, plane);
+            var profile = new CurveArrArray();
+            profile.Append(LoopArray(points));
+            if (holes != null)
+            {
+                foreach (var hole in holes)
+                {
+                    if (hole != null && hole.Count >= 3) profile.Append(LoopArray(hole));
+                }
+            }
+
+            try
+            {
+                return CreateExtrusionWithOffsets(document, isSolid, profile, sketchPlane, startFt, endFt);
+            }
+            catch
+            {
+                var reversed = new List<XYZ>(points);
+                reversed.Reverse();
+                var altProfile = new CurveArrArray();
+                altProfile.Append(LoopArray(reversed));
+                if (holes != null)
+                {
+                    foreach (var hole in holes)
+                    {
+                        if (hole == null || hole.Count < 3) continue;
+                        var revHole = new List<XYZ>(hole);
+                        revHole.Reverse();
+                        altProfile.Append(LoopArray(revHole));
+                    }
+                }
+                return CreateExtrusionWithOffsets(document, isSolid, altProfile, sketchPlane, startFt, endFt);
+            }
+        }
+
         private static Extrusion Extrude(
             Document document,
             Plane plane,
@@ -689,7 +895,12 @@ namespace FamilyAgent.Addin
             }
         }
 
-        private static Extrusion CreateBoxForm(Document document, ResolvedSolid solid, Vec3d offset, bool isSolid)
+        private static Extrusion CreateBoxForm(
+            Document document,
+            ResolvedSolid solid,
+            Vec3d offset,
+            bool isSolid,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var width = Ft(Math.Abs(solid.Size.X));
             var depth = Ft(Math.Abs(solid.Size.Y));
@@ -702,7 +913,10 @@ namespace FamilyAgent.Addin
             var u = new XYZ(Math.Cos(angle), Math.Sin(angle), 0);
             var v = new XYZ(-Math.Sin(angle), Math.Cos(angle), 0);
 
-            var zBase = Math.Min(solid.Origin.Z, solid.Origin.Z + solid.Size.Z) + offset.Z;
+            var sketchAtZero = offsetPlan != null && offsetPlan.SketchAtZero;
+            var zBase = sketchAtZero
+                ? offset.Z
+                : Math.Min(solid.Origin.Z, solid.Origin.Z + solid.Size.Z) + offset.Z;
             var center = new XYZ(
                 Ft(solid.Origin.X + offset.X),
                 Ft(solid.Origin.Y + offset.Y),
@@ -721,6 +935,13 @@ namespace FamilyAgent.Addin
             var profile = new CurveArrArray();
             var loop = BuildRectLoop(plane, center, u, v, halfWidth, halfDepth, radius);
             profile.Append(loop);
+
+            if (sketchAtZero)
+            {
+                var startFt = Ft(solid.Origin.Z);
+                var endFt = Ft(solid.Origin.Z + solid.Size.Z);
+                return CreateExtrusionWithOffsets(document, isSolid, profile, sketchPlane, startFt, endFt);
+            }
 
             return document.FamilyCreate.NewExtrusion(isSolid, profile, sketchPlane, height);
         }
@@ -815,7 +1036,8 @@ namespace FamilyAgent.Addin
             Vec3d offset,
             double radiusMm,
             bool isSolid,
-            bool asBore)
+            bool asBore,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var radius = Ft(radiusMm);
             var length = Ft(Math.Abs(solid.Height));
@@ -823,10 +1045,12 @@ namespace FamilyAgent.Addin
             if (radius <= 0 || length <= 0) throw new InvalidOperationException("cylinder has a zero dimension");
 
             var direction = AxisUnit(solid.Axis) * (solid.Height >= 0 ? 1 : -1);
+            var sketchAtZero = !asBore && offsetPlan != null && offsetPlan.SketchAtZero;
+            var baseCoord = solid.Axis == "x" ? solid.Base.X : solid.Axis == "y" ? solid.Base.Y : solid.Base.Z;
             var basePoint = new XYZ(
-                Ft(solid.Base.X + offset.X),
-                Ft(solid.Base.Y + offset.Y),
-                Ft(solid.Base.Z + offset.Z));
+                Ft((sketchAtZero && solid.Axis == "x" ? 0 : solid.Base.X) + offset.X),
+                Ft((sketchAtZero && solid.Axis == "y" ? 0 : solid.Base.Y) + offset.Y),
+                Ft((sketchAtZero && solid.Axis == "z" ? 0 : solid.Base.Z) + offset.Z));
 
             // A bore has to overshoot both ends to cut the tube cleanly.
             var start = asBore ? basePoint - direction * Ft(0.6) : basePoint;
@@ -844,6 +1068,12 @@ namespace FamilyAgent.Addin
                 arcLoop.Append(Arc.Create(plane, radius, 0, Math.PI));
                 arcLoop.Append(Arc.Create(plane, radius, Math.PI, 2 * Math.PI));
                 profile.Append(arcLoop);
+                if (sketchAtZero)
+                {
+                    var startFt = Ft(baseCoord);
+                    var endFt = Ft(baseCoord + solid.Height);
+                    return CreateExtrusionWithOffsets(document, isSolid, profile, sketchPlane, startFt, endFt);
+                }
                 return document.FamilyCreate.NewExtrusion(isSolid, profile, sketchPlane, end);
             }
 
@@ -863,7 +1093,8 @@ namespace FamilyAgent.Addin
             Document document,
             ResolvedSolid solid,
             Vec3d offset,
-            bool isSolid)
+            bool isSolid,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var outerRadius = Ft(solid.Radius);
             var innerRadius = Ft(solid.InnerRadius);
@@ -875,10 +1106,12 @@ namespace FamilyAgent.Addin
                 throw new InvalidOperationException("inner radius cannot be greater than or equal to outer radius");
 
             var direction = AxisUnit(solid.Axis) * (solid.Height >= 0 ? 1 : -1);
+            var sketchAtZero = offsetPlan != null && offsetPlan.SketchAtZero;
+            var baseCoord = solid.Axis == "x" ? solid.Base.X : solid.Axis == "y" ? solid.Base.Y : solid.Base.Z;
             var basePoint = new XYZ(
-                Ft(solid.Base.X + offset.X),
-                Ft(solid.Base.Y + offset.Y),
-                Ft(solid.Base.Z + offset.Z));
+                Ft((sketchAtZero && solid.Axis == "x" ? 0 : solid.Base.X) + offset.X),
+                Ft((sketchAtZero && solid.Axis == "y" ? 0 : solid.Base.Y) + offset.Y),
+                Ft((sketchAtZero && solid.Axis == "z" ? 0 : solid.Base.Z) + offset.Z));
 
             var plane = PlaneAt(basePoint, direction);
             var sketchPlane = SketchPlane.Create(document, plane);
@@ -903,6 +1136,13 @@ namespace FamilyAgent.Addin
                 var innerPoints = CirclePoints(plane, basePoint, innerRadius, segments);
                 profile.Append(LoopArray(outerPoints));
                 profile.Append(LoopArray(innerPoints));
+            }
+
+            if (sketchAtZero)
+            {
+                var startFt = Ft(baseCoord);
+                var endFt = Ft(baseCoord + solid.Height);
+                return CreateExtrusionWithOffsets(document, isSolid, profile, sketchPlane, startFt, endFt);
             }
 
             return document.FamilyCreate.NewExtrusion(isSolid, profile, sketchPlane, length);
@@ -1559,7 +1799,8 @@ namespace FamilyAgent.Addin
             Vec3d offset,
             bool isSolid,
             IList<Vec2d> outerPoints,
-            IList<List<Vec2d>> cutHoles)
+            IList<List<Vec2d>> cutHoles,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var plane = part.Solid.Plane;
             var holes = new List<List<Vec2d>>();
@@ -1582,7 +1823,7 @@ namespace FamilyAgent.Addin
                 To = part.Solid.To,
             };
 
-            return CreatePrismForm(document, synthetic, offset, isSolid);
+            return CreatePrismForm(document, synthetic, offset, isSolid, offsetPlan);
         }
 
         private static bool SegmentsIntersect(Vec2d a, Vec2d b, Vec2d c, Vec2d d)
@@ -1726,9 +1967,11 @@ namespace FamilyAgent.Addin
             Document document,
             ResolvedPart part,
             Vec3d offset,
-            bool isSolid)
+            bool isSolid,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var solid = part.Solid;
+            var sketchAtZero = offsetPlan != null && offsetPlan.SketchAtZero;
 
             if (solid.Kind == "box")
             {
@@ -1743,7 +1986,9 @@ namespace FamilyAgent.Addin
                 var u = new XYZ(Math.Cos(angle), Math.Sin(angle), 0);
                 var v = new XYZ(-Math.Sin(angle), Math.Cos(angle), 0);
 
-                var zBase = Math.Min(solid.Origin.Z, solid.Origin.Z + solid.Size.Z) + offset.Z;
+                var zBase = sketchAtZero
+                    ? offset.Z
+                    : Math.Min(solid.Origin.Z, solid.Origin.Z + solid.Size.Z) + offset.Z;
                 var center = new XYZ(
                     Ft(solid.Origin.X + offset.X),
                     Ft(solid.Origin.Y + offset.Y),
@@ -1779,6 +2024,13 @@ namespace FamilyAgent.Addin
                     profile.Append(holeLoop);
                 }
 
+                if (sketchAtZero)
+                {
+                    var startFt = Ft(solid.Origin.Z);
+                    var endFt = Ft(solid.Origin.Z + solid.Size.Z);
+                    return CreateExtrusionWithOffsets(document, isSolid, profile, sketchPlane, startFt, endFt);
+                }
+
                 return document.FamilyCreate.NewExtrusion(isSolid, profile, sketchPlane, height);
             }
 
@@ -1789,10 +2041,11 @@ namespace FamilyAgent.Addin
                 throw new InvalidOperationException("flange cylinder has non-positive dimensions");
 
             var direction = AxisUnit(solid.Axis) * (solid.Height >= 0 ? 1 : -1);
+            var baseCoord = solid.Axis == "x" ? solid.Base.X : solid.Axis == "y" ? solid.Base.Y : solid.Base.Z;
             var basePoint = new XYZ(
-                Ft(solid.Base.X + offset.X),
-                Ft(solid.Base.Y + offset.Y),
-                Ft(solid.Base.Z + offset.Z));
+                Ft((sketchAtZero && solid.Axis == "x" ? 0 : solid.Base.X) + offset.X),
+                Ft((sketchAtZero && solid.Axis == "y" ? 0 : solid.Base.Y) + offset.Y),
+                Ft((sketchAtZero && solid.Axis == "z" ? 0 : solid.Base.Z) + offset.Z));
 
             var cylPlane = PlaneAt(basePoint, direction);
             var cylSketchPlane = SketchPlane.Create(document, cylPlane);
@@ -1831,6 +2084,13 @@ namespace FamilyAgent.Addin
                 holeLoop.Append(Arc.Create(holePlane, holeRadius, 0, Math.PI));
                 holeLoop.Append(Arc.Create(holePlane, holeRadius, Math.PI, 2 * Math.PI));
                 cylProfile.Append(holeLoop);
+            }
+
+            if (sketchAtZero)
+            {
+                var startFt = Ft(baseCoord);
+                var endFt = Ft(baseCoord + solid.Height);
+                return CreateExtrusionWithOffsets(document, isSolid, cylProfile, cylSketchPlane, startFt, endFt);
             }
 
             return document.FamilyCreate.NewExtrusion(isSolid, cylProfile, cylSketchPlane, length);
@@ -2066,7 +2326,12 @@ namespace FamilyAgent.Addin
             }
         }
 
-        private static Extrusion CreatePrismForm(Document document, ResolvedSolid solid, Vec3d offset, bool isSolid)
+        private static Extrusion CreatePrismForm(
+            Document document,
+            ResolvedSolid solid,
+            Vec3d offset,
+            bool isSolid,
+            ExtrusionOffsetPlan offsetPlan = null)
         {
             var rawDepthMm = Math.Abs(solid.To - solid.From);
             if (rawDepthMm <= 1e-9) throw new InvalidOperationException("prism has a zero depth");
@@ -2079,7 +2344,8 @@ namespace FamilyAgent.Addin
 
             XYZ u, v, axisUnit;
             XYZ origin;
-            var baseCoordinate = Math.Min(solid.From, solid.To);
+            var sketchAtZero = offsetPlan != null && offsetPlan.SketchAtZero;
+            var baseCoordinate = sketchAtZero ? 0.0 : Math.Min(solid.From, solid.To);
 
             switch (solid.Plane)
             {
@@ -2133,11 +2399,19 @@ namespace FamilyAgent.Addin
                 holes.Add(loop);
             }
 
+            var sketchPlane = Plane.CreateByOriginAndBasis(origin, u, v);
+            if (sketchAtZero)
+            {
+                var startFt = solid.Plane == "xz" ? -Ft(solid.To) : Ft(solid.From);
+                var endFt = solid.Plane == "xz" ? -Ft(solid.From) : Ft(solid.To);
+                return ExtrudeWithOffsets(document, sketchPlane, points, holes, startFt, endFt, isSolid);
+            }
+
             var normal = u.CrossProduct(v);
             var desired = axisUnit * Math.Sign(solid.To - solid.From);
             var end = desired.DotProduct(normal) > 0 ? length : -length;
 
-            return Extrude(document, Plane.CreateByOriginAndBasis(origin, u, v), points, holes, end, isSolid);
+            return Extrude(document, sketchPlane, points, holes, end, isSolid);
         }
 
         private static SweepProfile CreateLoftProfile(Document document, IList<Vec2d> points)
@@ -3273,10 +3547,10 @@ namespace FamilyAgent.Addin
             if (element == null || connector == null) return;
             var manager = document.FamilyManager;
 
-            void TryAssociateOrSet(BuiltInParameter bip, Num? num, double fallbackVal, bool isRadius = false)
+            bool TryAssociateOrSet(BuiltInParameter bip, Num? num, double fallbackVal, bool isRadius = false, bool forceHalfParam = false)
             {
                 var p = element.get_Parameter(bip);
-                if (p == null || p.IsReadOnly) return;
+                if (p == null || p.IsReadOnly) return false;
 
                 if (num.HasValue)
                 {
@@ -3285,16 +3559,34 @@ namespace FamilyAgent.Addin
                     {
                         var expr = n.Expression.Trim();
                         // If expression directly references a parameter like "[Nominal Diameter]" or "[Duct Width]"
-                        var matchName = expr.Trim('[', ']');
-                        var famParam = FindParameter(manager, matchName);
-                        if (famParam != null)
+                        if (ExtrusionParamPlan.TrySingleLengthParam(n, parameters.ByKey, out var directName))
                         {
-                            try
+                            var targetName = forceHalfParam ? directName + " Half" : directName;
+                            var famParam = FindParameter(manager, targetName);
+                            if (famParam != null && manager.CanElementParameterBeAssociated(p))
                             {
-                                manager.AssociateElementParameterToFamilyParameter(p, famParam);
-                                return;
+                                try
+                                {
+                                    manager.AssociateElementParameterToFamilyParameter(p, famParam);
+                                    return true;
+                                }
+                                catch { }
                             }
-                            catch { }
+                        }
+                        else if (forceHalfParam &&
+                                 ExtrusionParamPlan.TryHalfLengthParam(n, parameters.ByKey, out var halfSource, out var isNeg) &&
+                                 !isNeg)
+                        {
+                            var famParam = FindParameter(manager, halfSource + " Half");
+                            if (famParam != null && manager.CanElementParameterBeAssociated(p))
+                            {
+                                try
+                                {
+                                    manager.AssociateElementParameterToFamilyParameter(p, famParam);
+                                    return true;
+                                }
+                                catch { }
+                            }
                         }
 
                         try
@@ -3302,7 +3594,7 @@ namespace FamilyAgent.Addin
                             var evaluated = Expression.Evaluate(expr, parameters.Lookup);
                             var ft = Ft(isRadius ? evaluated / 2.0 : evaluated);
                             p.Set(ft);
-                            return;
+                            return true;
                         }
                         catch { }
                     }
@@ -3310,20 +3602,31 @@ namespace FamilyAgent.Addin
                     {
                         var ft = Ft(isRadius ? n.Value / 2.0 : n.Value);
                         p.Set(ft);
-                        return;
+                        return true;
                     }
                 }
 
                 if (fallbackVal > 0)
                 {
-                    try { p.Set(Ft(isRadius ? fallbackVal / 2.0 : fallbackVal)); } catch { }
+                    try { p.Set(Ft(isRadius ? fallbackVal / 2.0 : fallbackVal)); return true; } catch { }
                 }
+                return false;
             }
 
             if (element.Shape == ConnectorProfileType.Round)
             {
-                // Pipe or round duct radius
-                TryAssociateOrSet(BuiltInParameter.CONNECTOR_RADIUS, connector.Diameter, 50, isRadius: true);
+                // Prefer CONNECTOR_DIAMETER when available & associable (so a diameter parameter links 1:1);
+                // otherwise link CONNECTOR_RADIUS to "<Diameter> Half" rather than binding radius to diameter!
+                var diameterParam = element.get_Parameter(BuiltInParameter.CONNECTOR_DIAMETER);
+                if (diameterParam != null && !diameterParam.IsReadOnly &&
+                    (!connector.Diameter.HasValue || !connector.Diameter.Value.IsExpression || manager.CanElementParameterBeAssociated(diameterParam)))
+                {
+                    TryAssociateOrSet(BuiltInParameter.CONNECTOR_DIAMETER, connector.Diameter, 100, isRadius: false, forceHalfParam: false);
+                }
+                else
+                {
+                    TryAssociateOrSet(BuiltInParameter.CONNECTOR_RADIUS, connector.Diameter, 50, isRadius: true, forceHalfParam: true);
+                }
             }
             else if (element.Shape == ConnectorProfileType.Rectangular)
             {

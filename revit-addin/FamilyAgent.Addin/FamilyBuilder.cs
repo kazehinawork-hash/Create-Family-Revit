@@ -692,183 +692,208 @@ namespace FamilyAgent.Addin
                 stage = "opening the family template";
                 var template = TemplateCatalog.Resolve(app, spec);
                 document = app.NewFamilyDocument(template);
-                FamilyCategoryAssigner.Apply(document, spec, result.Warnings);
 
-                PlaneSkeleton skeleton = null;
-                List<Element> forms;
-                var partByForm = new Dictionary<long, ResolvedPart>();
-                IDictionary<string, Element> connectorHosts = new Dictionary<string, Element>();
-                var joins = 0;
-                var failedParts = new List<string>();
-
-                stage = "building the family";
-                using (var transaction = SilentTransaction(document, "Family Agent — build family", buildFailures))
+                using (var group = new TransactionGroup(document, "Family Agent — build family"))
                 {
-                    transaction.Start();
+                    group.Start();
+                    FamilyCategoryAssigner.Apply(document, spec, result.Warnings);
 
-                    var manager = document.FamilyManager;
-                    CreateFamilyType(manager, spec);
-                    CreateParameters(document, manager, parameters, result.Warnings, populateOtherTypes: true);
-                    if (IncludeConstraints)
+                    PlaneSkeleton skeleton = null;
+                    List<Element> forms;
+                    var partByForm = new Dictionary<long, ResolvedPart>();
+                    var associatedFormAxes = new HashSet<string>(StringComparer.Ordinal);
+                    var associatedParams = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    IDictionary<string, Element> connectorHosts = new Dictionary<string, Element>();
+                    var joins = 0;
+                    var failedParts = new List<string>();
+
+                    stage = "building the family";
+                    using (var transaction = SilentTransaction(document, "Family Agent — build family", buildFailures))
                     {
-                        skeleton = CreateReferencePlanes(document, manager, parameters, model, result.Warnings);
-                    }
-                    forms = CreateGeometry(
-                        document, model, parameters, materials, result.Warnings, partByForm, failedParts);
-                    joins = JoinOverlappingForms(
-                        document, forms, partByForm, materials, result.Warnings);
-                    connectorHosts = CreateConnectorHosts(
-                        document, spec, parameters, forms, partByForm, result.Warnings);
+                        transaction.Start();
 
-                    var status = transaction.Commit();
-                    if (status != TransactionStatus.Committed)
-                    {
-                        throw new InvalidOperationException(
-                            $"Revit rolled the family back ({status}): {string.Join(" ", buildFailures.Messages.Take(5))}");
-                    }
-                }
+                        var manager = document.FamilyManager;
+                        CreateFamilyType(manager, spec);
+                        CreateParameters(document, manager, parameters, result.Warnings, populateOtherTypes: true);
+                        // Derived Half / Neg Half helper parameters must be created BEFORE any dimension exists:
+                        // Revit refuses a new formula parameter once a dimension has been labelled.
+                        PrepareDerivedHalfParameters(manager, spec, parameters, result.Warnings);
+                        if (IncludeConstraints)
+                        {
+                            skeleton = CreateReferencePlanes(document, manager, parameters, model, result.Warnings);
+                        }
+                        forms = CreateGeometry(
+                            document, spec, model, parameters, materials, result.Warnings,
+                            partByForm, failedParts, associatedFormAxes, associatedParams);
+                        joins = JoinOverlappingForms(
+                            document, forms, partByForm, materials, result.Warnings);
+                        connectorHosts = CreateConnectorHosts(
+                            document, spec, parameters, forms, partByForm, result.Warnings);
 
-                foreach (var message in buildFailures.Messages.Take(5)) result.Warnings.Add(message);
+                        document.Regenerate();
 
-                var refDimensions = 0;
-                var locks = 0;
-                var faceDimensions = 0;
-                var radialDimensions = 0;
-                var inert = new List<string>();
-                var flex = string.Empty;
-                var constraintMode = "rebuild";
-                var probeFailures = 0;
-
-                if (IncludeConstraints && skeleton != null)
-                {
-                    var lockedFormAxes = new HashSet<string>(StringComparer.Ordinal);
-                    var solvedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                    if (LockFacesToPlanes)
-                    {
-                        stage = "locking the geometry to the reference planes";
-                        locks = LockGeometry(
-                            document, skeleton, forms, partByForm, out lockedFormAxes, result.Warnings);
+                        var status = transaction.Commit();
+                        if (status != TransactionStatus.Committed)
+                        {
+                            throw new InvalidOperationException(
+                                $"Revit rolled the family back ({status}): {string.Join(" ", buildFailures.Messages.Take(5))}");
+                        }
                     }
 
-                    // Planes are dimensioned after the locks, so a formula parameter never
-                    // labels a plane a form is already aligned to.
-                    stage = "dimensioning the reference planes";
-                    refDimensions = CreateDimensions(document, skeleton, skeleton.Dimensions, result.Warnings);
+                    foreach (var message in buildFailures.Messages.Take(5)) result.Warnings.Add(message);
 
-                    if (LockFacesToPlanes)
+                    var refDimensions = 0;
+                    var locks = 0;
+                    var faceDimensions = 0;
+                    var radialDimensions = 0;
+                    var inert = new List<string>();
+                    var flex = string.Empty;
+                    var constraintMode = "rebuild";
+                    var probeFailures = 0;
+
+                    if (IncludeConstraints && skeleton != null)
                     {
-                        stage = "dimensioning the part faces";
-                        faceDimensions = CreateFaceDimensions(
-                            document, spec, skeleton, forms, partByForm, parameters,
-                            lockedFormAxes, out solvedFaces, result.Warnings);
-                        radialDimensions = CreateRadialDimensions(
-                            document, skeleton, forms, parameters, solvedFaces, result.Warnings);
+                        var lockedFormAxes = new HashSet<string>(StringComparer.Ordinal);
+                        var solvedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                        if (LockFacesToPlanes)
+                        {
+                            stage = "locking the geometry to the reference planes";
+                            locks = LockGeometry(
+                                document, skeleton, forms, partByForm, out lockedFormAxes, result.Warnings, associatedFormAxes);
+                        }
+
+                        // Planes are dimensioned after the locks, so a formula parameter never
+                        // labels a plane a form is already aligned to.
+                        stage = "dimensioning the reference planes";
+                        refDimensions = CreateDimensions(document, skeleton, skeleton.Dimensions, result.Warnings);
+
+                        if (LockFacesToPlanes)
+                        {
+                            stage = "dimensioning the part faces";
+                            faceDimensions = CreateFaceDimensions(
+                                document, spec, skeleton, forms, partByForm, parameters,
+                                lockedFormAxes, out solvedFaces, result.Warnings, associatedParams);
+                            radialDimensions = CreateRadialDimensions(
+                                document, skeleton, forms, parameters, solvedFaces, result.Warnings, spec, partByForm);
+                        }
+
+                        // Revit is the judge: flex every driver and drop whatever it refuses, so
+                        // the saved family always stays editable when loaded into a project.
+                        stage = "validating the constraints";
+                        try
+                        {
+                            flex = ValidateConstraints(
+                                document, parameters, result.Warnings, LockFacesToPlanes,
+                                out constraintMode, out probeFailures);
+                        }
+                        catch (Exception ex)
+                        {
+                            constraintMode = "rebuild";
+                            flex = "error: " + ex.Message;
+                        }
+
+                        // Set Is Reference LAST: creating dimensions resets planes to Weak Reference.
+                        ApplyReferencePlaneRoles(document, skeleton, result.Warnings);
+
+                        // Inert means "labelled but shapes nothing": a formula parameter only
+                        // reports, and a dimension on a void cut cannot drive it, yet both still
+                        // size real geometry. Only parameters absent from every part expression
+                        // are truly inert.
+                        var formulaNames = new HashSet<string>(
+                            parameters.Ordered
+                                .Where(parameter => !string.IsNullOrWhiteSpace(parameter.Formula))
+                                .Select(parameter => parameter.Name),
+                            StringComparer.OrdinalIgnoreCase);
+                        var drivenParts = ParameterPartDependencies(spec);
+                        inert = skeleton.Inert()
+                            .Where(name => !solvedFaces.Contains(name) && !associatedParams.Contains(name) && !formulaNames.Contains(name))
+                            .Where(name => !(drivenParts.TryGetValue(name, out var parts) && parts.Count > 0))
+                            .ToList();
+
+                        if (constraintMode != "constraints")
+                        {
+                            locks = 0;
+                            faceDimensions = 0;
+                            radialDimensions = 0;
+                        }
                     }
 
-                    // Revit is the judge: flex every driver and drop whatever it refuses, so
-                    // the saved family always stays editable when loaded into a project.
-                    stage = "validating the constraints";
-                    try
+                    if (failedParts.Count > 0)
                     {
-                        flex = ValidateConstraints(
-                            document, parameters, result.Warnings, LockFacesToPlanes,
-                            out constraintMode, out probeFailures);
-                    }
-                    catch (Exception ex)
-                    {
-                        constraintMode = "rebuild";
-                        flex = "error: " + ex.Message;
+                        result.Warnings.Add(
+                            $"{failedParts.Count} part/copy không dựng được: {string.Join("; ", failedParts.Take(8))}");
                     }
 
-                    // Inert means "labelled but shapes nothing": a formula parameter only
-                    // reports, and a dimension on a void cut cannot drive it, yet both still
-                    // size real geometry. Only parameters absent from every part expression
-                    // are truly inert.
-                    var formulaNames = new HashSet<string>(
-                        parameters.Ordered
-                            .Where(parameter => !string.IsNullOrWhiteSpace(parameter.Formula))
-                            .Select(parameter => parameter.Name),
-                        StringComparer.OrdinalIgnoreCase);
-                    var drivenParts = ParameterPartDependencies(spec);
-                    inert = skeleton.Inert()
-                        .Where(name => !solvedFaces.Contains(name) && !formulaNames.Contains(name))
-                        .Where(name => !(drivenParts.TryGetValue(name, out var parts) && parts.Count > 0))
-                        .ToList();
+                    stage = "creating MEP connectors";
+                    var connectors = CreateConnectors(
+                        document, spec, parameters, forms, connectorHosts, result.Warnings);
 
-                    if (constraintMode != "constraints")
+                    if (spec.Types != null && spec.Types.Count > 0 && constraintMode != "rebuild")
                     {
-                        locks = 0;
-                        faceDimensions = 0;
-                        radialDimensions = 0;
+                        stage = "creating family types";
+                        result.Types = ApplySpecTypes(document, spec, parameters, result.Warnings);
                     }
-                }
 
-                if (failedParts.Count > 0)
-                {
-                    result.Warnings.Add(
-                        $"{failedParts.Count} part/copy không dựng được: {string.Join("; ", failedParts.Take(8))}");
-                }
-
-                stage = "creating MEP connectors";
-                var connectors = CreateConnectors(
-                    document, spec, parameters, forms, connectorHosts, result.Warnings);
-
-                result.Stats = new
-                {
-                    parts = model.Parts.Count,
-                    instances = model.Instances,
-                    forms = forms.Count(f => f is Extrusion),
-                    lofts = forms.Count(f => f.GetType() == typeof(Form)),
-                    sweptBlends = forms.Count(f => f is SweptBlend),
-                    freeforms = forms.Count(f => f is FreeFormElement),
-                    freeformParts = forms
-                        .Where(form => form is FreeFormElement)
-                        .Select(form => partByForm != null &&
-                                        partByForm.TryGetValue(form.Id.Value, out var source)
-                            ? source.Id
-                            : form.Name)
-                        .ToList(),
-                    voids = forms.Count(f => f is Extrusion extrusion && !extrusion.IsSolid),
-                    refPlanes = skeleton?.Created ?? 0,
-                    refDimensions,
-                    locks,
-                    mode = constraintMode,
-                    qaPass = constraintMode == "constraints" && probeFailures == 0 && failedParts.Count == 0,
-                    probeFailures,
-                    joins,
-                    totalForms = forms.Count,
-                    missingForms = Math.Max(0, model.Instances - forms.Count),
-                    failedParts,
-                    lod = spec.Lod,
-                    driving = skeleton?.Driving ?? new List<string>(),
-                    unlabelled = skeleton?.Unlabelled ?? new List<string>(),
-                    inert,
-                    flex,
-                    faceDimensions,
-                    radialDimensions,
-                    connectors,
-                    parameters = parameters.Ordered.Count,
-                    volumeMm3 = Math.Round(TotalVolume(forms) * Math.Pow(MmPerFoot, 3)),
-                    bounds = new
+                    result.Stats = new
                     {
-                        x = Math.Round(model.Bounds.Size.X),
-                        y = Math.Round(model.Bounds.Size.Y),
-                        z = Math.Round(model.Bounds.Size.Z),
-                    },
-                    elapsedMs = (int)(DateTime.UtcNow - started).TotalMilliseconds,
-                };
+                        parts = model.Parts.Count,
+                        instances = model.Instances,
+                        forms = forms.Count(f => f is Extrusion),
+                        lofts = forms.Count(f => f.GetType() == typeof(Form)),
+                        sweptBlends = forms.Count(f => f is SweptBlend),
+                        freeforms = forms.Count(f => f is FreeFormElement),
+                        freeformParts = forms
+                            .Where(form => form is FreeFormElement)
+                            .Select(form => partByForm != null &&
+                                            partByForm.TryGetValue(form.Id.Value, out var source)
+                                ? source.Id
+                                : form.Name)
+                            .ToList(),
+                        voids = forms.Count(f => f is Extrusion extrusion && !extrusion.IsSolid),
+                        refPlanes = skeleton?.Created ?? 0,
+                        refDimensions,
+                        locks,
+                        mode = constraintMode,
+                        qaPass = constraintMode == "constraints" && probeFailures == 0 && failedParts.Count == 0,
+                        probeFailures,
+                        joins,
+                        totalForms = forms.Count,
+                        missingForms = Math.Max(0, model.Instances - forms.Count),
+                        failedParts,
+                        lod = spec.Lod,
+                        driving = skeleton?.Driving ?? new List<string>(),
+                        unlabelled = skeleton?.Unlabelled ?? new List<string>(),
+                        inert,
+                        flex,
+                        faceDimensions,
+                        radialDimensions,
+                        connectors,
+                        parameters = parameters.Ordered.Count,
+                        volumeMm3 = Math.Round(TotalVolume(forms) * Math.Pow(MmPerFoot, 3)),
+                        bounds = new
+                        {
+                            x = Math.Round(model.Bounds.Size.X),
+                            y = Math.Round(model.Bounds.Size.Y),
+                            z = Math.Round(model.Bounds.Size.Z),
+                        },
+                        elapsedMs = (int)(DateTime.UtcNow - started).TotalMilliseconds,
+                    };
 
-                stage = "saving the family";
-                PrepareViews(document, spec.Lod);
+                    stage = "saving the family";
+                    PrepareViews(document, spec.Lod);
 
-                stage = "storing the spec";
-                using (var transaction = new Transaction(document, "Family Agent — store spec"))
-                {
-                    transaction.Start();
-                    SpecStore.Save(document, json);
-                    SpecStore.SaveMode(document, constraintMode);
-                    transaction.Commit();
+                    stage = "storing the spec";
+                    using (var transaction = new Transaction(document, "Family Agent — store spec"))
+                    {
+                        transaction.Start();
+                        SpecStore.Save(document, json);
+                        SpecStore.SaveMode(document, constraintMode);
+                        document.Regenerate();
+                        transaction.Commit();
+                    }
+
+                    group.Assimilate();
                 }
 
                 stage = "saving the family";
@@ -968,6 +993,8 @@ namespace FamilyAgent.Addin
                 PlaneSkeleton skeleton = null;
                 List<Element> forms;
                 var partByForm = new Dictionary<long, ResolvedPart>();
+                var associatedFormAxes = new HashSet<string>(StringComparer.Ordinal);
+                var associatedParams = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 IDictionary<string, Element> connectorHosts = new Dictionary<string, Element>();
                 var joins = 0;
                 var failedParts = new List<string>();
@@ -984,16 +1011,20 @@ namespace FamilyAgent.Addin
                         CreateFamilyType(manager, spec);
                     }
                     CreateParameters(document, manager, parameters, result.Warnings, populateOtherTypes: false);
+                    PrepareDerivedHalfParameters(manager, spec, parameters, result.Warnings);
                     if (IncludeConstraints)
                     {
                         skeleton = CreateReferencePlanes(document, manager, parameters, model, result.Warnings);
                     }
                     forms = CreateGeometry(
-                        document, model, parameters, materials, result.Warnings, partByForm, failedParts);
+                        document, spec, model, parameters, materials, result.Warnings,
+                        partByForm, failedParts, associatedFormAxes, associatedParams);
                     joins = JoinOverlappingForms(
                         document, forms, partByForm, materials, result.Warnings);
                     connectorHosts = CreateConnectorHosts(
                         document, spec, parameters, forms, partByForm, result.Warnings);
+
+                    document.Regenerate();
 
                     var status = transaction.Commit();
                     if (status != TransactionStatus.Committed)
@@ -1023,7 +1054,7 @@ namespace FamilyAgent.Addin
                     {
                         stage = "locking the geometry to the reference planes";
                         locks = LockGeometry(
-                            document, skeleton, forms, partByForm, out lockedFormAxes, result.Warnings);
+                            document, skeleton, forms, partByForm, out lockedFormAxes, result.Warnings, associatedFormAxes);
                     }
 
                     // Planes are dimensioned after the locks, so a formula parameter never
@@ -1036,9 +1067,9 @@ namespace FamilyAgent.Addin
                         stage = "dimensioning the part faces";
                         faceDimensions = CreateFaceDimensions(
                             document, spec, skeleton, forms, partByForm, parameters,
-                            lockedFormAxes, out solvedFaces, result.Warnings);
+                            lockedFormAxes, out solvedFaces, result.Warnings, associatedParams);
                         radialDimensions = CreateRadialDimensions(
-                            document, skeleton, forms, parameters, solvedFaces, result.Warnings);
+                            document, skeleton, forms, parameters, solvedFaces, result.Warnings, spec, partByForm);
                     }
 
                     // Revit is the judge: flex every driver and drop whatever it refuses, so
@@ -1056,6 +1087,8 @@ namespace FamilyAgent.Addin
                         flex = "error: " + ex.Message;
                     }
 
+                    ApplyReferencePlaneRoles(document, skeleton, result.Warnings);
+
                     // Inert means "labelled but shapes nothing": a formula parameter only
                     // reports, and a dimension on a void cut cannot drive it, yet both still
                     // size real geometry. Only parameters absent from every part expression
@@ -1067,7 +1100,7 @@ namespace FamilyAgent.Addin
                         StringComparer.OrdinalIgnoreCase);
                     var drivenParts = ParameterPartDependencies(spec);
                     inert = skeleton.Inert()
-                        .Where(name => !solvedFaces.Contains(name) && !formulaNames.Contains(name))
+                        .Where(name => !solvedFaces.Contains(name) && !associatedParams.Contains(name) && !formulaNames.Contains(name))
                         .Where(name => !(drivenParts.TryGetValue(name, out var parts) && parts.Count > 0))
                         .ToList();
 
@@ -1220,7 +1253,11 @@ namespace FamilyAgent.Addin
                 {
                     try
                     {
-                        if (!string.IsNullOrWhiteSpace(parameter.Formula) && !labelled.Contains(parameter.Id))
+                        var associated = parameter.AssociatedParameters != null &&
+                                         parameter.AssociatedParameters.Size > 0;
+                        if (!string.IsNullOrWhiteSpace(parameter.Formula) &&
+                            !labelled.Contains(parameter.Id) &&
+                            !associated)
                         {
                             return true;
                         }
@@ -1491,7 +1528,7 @@ namespace FamilyAgent.Addin
                         continue;
                     }
 
-                    ApplyValue(manager, familyParameter, parameter, warnings);
+                    ApplyValue(document, manager, familyParameter, parameter, warnings);
                     createdParams.Add((familyParameter, parameter));
                 }
                 catch (Exception ex)
@@ -1543,7 +1580,7 @@ namespace FamilyAgent.Addin
                             var currentVal = famType.AsDouble(target);
                             if (!currentVal.HasValue || Math.Abs(currentVal.Value) < 1e-9)
                             {
-                                ApplyValue(manager, target, source, new List<string>());
+                                ApplyValue(document, manager, target, source, new List<string>());
                             }
                         }
                     }
@@ -1574,6 +1611,7 @@ namespace FamilyAgent.Addin
         }
 
         private static void ApplyValue(
+            Document document,
             FamilyManager manager,
             Autodesk.Revit.DB.FamilyParameter target,
             ResolvedParameter parameter,
@@ -1600,6 +1638,16 @@ namespace FamilyAgent.Addin
 
             try
             {
+                if (IsType(parameter.Type, "Material") && target.StorageType == StorageType.ElementId)
+                {
+                    if (!string.IsNullOrWhiteSpace(parameter.Text))
+                    {
+                        var mat = FindOrCreateMaterial(document, parameter.Text.Trim(), null, warnings);
+                        if (mat != null) manager.Set(target, mat.Id);
+                    }
+                    return;
+                }
+
                 if (parameter.Text != null)
                 {
                     manager.Set(target, parameter.Text);
@@ -1661,6 +1709,147 @@ namespace FamilyAgent.Addin
             }
         }
 
+        private static void PrepareDerivedHalfParameters(
+            FamilyManager manager,
+            FamilySpec spec,
+            CoreParameterSet parameters,
+            List<string> warnings)
+        {
+            if (manager == null || spec == null || parameters == null) return;
+
+            var requirements = ExtrusionParamPlan.CollectDerivedHalfRequirements(spec, parameters);
+            foreach (var req in requirements)
+            {
+                var source = FindParameter(manager, req.SourceParam);
+                if (source == null) continue;
+
+                void EnsureFormulaParam(string derivedName, string formula)
+                {
+                    if (FindParameter(manager, derivedName) != null) return;
+                    Autodesk.Revit.DB.FamilyParameter created = null;
+                    try
+                    {
+                        created = manager.AddParameter(
+                            derivedName,
+                            GroupTypeId.Constraints,
+                            SpecTypeId.Length,
+                            source.IsInstance);
+                        if (created != null)
+                        {
+                            manager.SetFormula(created, formula);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (created != null)
+                        {
+                            try { manager.RemoveParameter(created); } catch { }
+                        }
+                        warnings?.Add($"Helper parameter \"{derivedName}\": {ex.Message}");
+                    }
+                }
+
+                var canonicalName = source.Definition?.Name ?? req.SourceParam;
+                if (req.NeedsHalf) EnsureFormulaParam(canonicalName + " Half", canonicalName + " / 2");
+                if (req.NeedsNegHalf) EnsureFormulaParam(canonicalName + " Neg Half", "-" + canonicalName + " / 2");
+            }
+        }
+
+        private static int ApplySpecTypes(
+            Document document,
+            FamilySpec spec,
+            CoreParameterSet parameters,
+            List<string> warnings)
+        {
+            if (document == null || spec?.Types == null || spec.Types.Count == 0) return 0;
+
+            var manager = document.FamilyManager;
+            var initialType = manager.CurrentType;
+            var formulaKeys = new HashSet<string>(
+                (spec.Parameters ?? new List<FamilyAgent.Core.FamilyParameter>())
+                    .Where(p => p != null && !string.IsNullOrWhiteSpace(p.Formula))
+                    .Select(p => (p.Name ?? string.Empty).Trim()),
+                StringComparer.OrdinalIgnoreCase);
+
+            var appliedCount = 0;
+
+            foreach (var row in spec.Types)
+            {
+                var typeName = (row?.Name ?? string.Empty).Trim();
+                if (typeName.Length == 0) continue;
+
+                var failures = new FailureCollector();
+                try
+                {
+                    using (var tx = SilentTransaction(document, "Family Agent — type " + typeName, failures))
+                    {
+                        tx.Start();
+                        if (initialType != null) manager.CurrentType = initialType;
+
+                        var targetType = manager.Types
+                            .Cast<FamilyType>()
+                            .FirstOrDefault(t => string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase))
+                            ?? manager.NewType(typeName);
+
+                        manager.CurrentType = targetType;
+
+                        foreach (var pair in row.Values ?? new Dictionary<string, double>())
+                        {
+                            if (formulaKeys.Contains(pair.Key)) continue;
+                            var fp = FindParameter(manager, pair.Key);
+                            if (fp == null || fp.IsReadOnly) continue;
+
+                            if (parameters.ByKey.TryGetValue(pair.Key, out var resolved) &&
+                                IsType(resolved.Type, "Angle"))
+                            {
+                                manager.Set(fp, pair.Value * DegToRad);
+                            }
+                            else if (fp.StorageType == StorageType.Integer)
+                            {
+                                manager.Set(fp, (int)Math.Round(pair.Value));
+                            }
+                            else if (fp.StorageType == StorageType.Double)
+                            {
+                                manager.Set(fp, pair.Value / MmPerFoot);
+                            }
+                        }
+
+                        document.Regenerate();
+
+                        if (tx.Commit() == TransactionStatus.Committed)
+                        {
+                            appliedCount += 1;
+                        }
+                        else
+                        {
+                            warnings?.Add(
+                                $"Type \"{typeName}\" bị hoàn tác khi dựng hình: {string.Join(" ", failures.Messages.Take(2))}");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings?.Add($"Type \"{typeName}\": {ex.Message}");
+                }
+            }
+
+            if (initialType != null)
+            {
+                try
+                {
+                    using (var restore = SilentTransaction(document, "Family Agent — restore type", new FailureCollector()))
+                    {
+                        restore.Start();
+                        manager.CurrentType = initialType;
+                        restore.Commit();
+                    }
+                }
+                catch { }
+            }
+
+            return appliedCount;
+        }
+
         private static ForgeTypeId SpecFor(string type)
         {
             switch ((type ?? "Length").Trim().ToLowerInvariant())
@@ -1670,6 +1859,7 @@ namespace FamilyAgent.Addin
                 case "integer": return SpecTypeId.Int.Integer;
                 case "text": return SpecTypeId.String.Text;
                 case "yesno": return SpecTypeId.Boolean.YesNo;
+                case "material": return SpecTypeId.Reference.Material;
                 default: return SpecTypeId.Length;
             }
         }
@@ -2242,11 +2432,24 @@ namespace FamilyAgent.Addin
 
             try
             {
+                var parameter = element.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                if (parameter == null) return;
+
+                // Following MCP Revit's ApplyMaterial: if the material name matches a
+                // Material family parameter, associate the element's material to it.
+                var manager = document.FamilyManager;
+                var familyParameter = manager != null ? FindParameter(manager, name.Trim()) : null;
+                if (familyParameter != null &&
+                    familyParameter.StorageType == StorageType.ElementId &&
+                    manager.CanElementParameterBeAssociated(parameter))
+                {
+                    manager.AssociateElementParameterToFamilyParameter(parameter, familyParameter);
+                    return;
+                }
+
+                if (parameter.IsReadOnly) return;
                 var material = FindOrCreateMaterial(document, name, color, warnings, cache);
                 if (material == null) return;
-
-                var parameter = element.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
-                if (parameter == null || parameter.IsReadOnly) return;
                 parameter.Set(material.Id);
             }
             catch (Exception ex)

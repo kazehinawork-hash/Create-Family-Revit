@@ -53,7 +53,7 @@ namespace FamilyAgent.Addin
 
             var categoryChanged =
                 family.FamilyCategory == null ||
-                family.FamilyCategory.Id.IntegerValue != target.Id.IntegerValue;
+                family.FamilyCategory.Id.Value != target.Id.Value;
 
             PartType? partType = null;
             if (IsFitting(builtIn))
@@ -73,7 +73,11 @@ namespace FamilyAgent.Addin
                 transaction.Start();
                 try
                 {
-                    if (categoryChanged) family.FamilyCategory = target;
+                    if (categoryChanged)
+                    {
+                        family.FamilyCategory = target;
+                        document.Regenerate();
+                    }
 
                     if (partType.HasValue)
                     {
