@@ -238,7 +238,8 @@ namespace FamilyAgent.Core
                     Formula = string.IsNullOrWhiteSpace(parameter.Formula) ? null : parameter.Formula.Trim(),
                 };
 
-                if (string.Equals(parameter.Type, "Text", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(parameter.Type, "Text", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(parameter.Type, "Material", StringComparison.OrdinalIgnoreCase))
                 {
                     resolved.Text = parameter.Value == null
                         ? string.Empty
